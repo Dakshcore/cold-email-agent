@@ -1,0 +1,9 @@
+# Personal data about prospects stays local
+data/
+campaigns/*
+!campaigns/_template/
+
+__pycache__/
+*.pyc
+.env
+.claude/settings.local.json
