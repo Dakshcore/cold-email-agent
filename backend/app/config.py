@@ -31,8 +31,8 @@ class Settings(BaseSettings):
     calendly_url: str = ""
     # Look up the mail servers of a lead's domain when verifying an address.
     verify_mx: bool = True
-    # Off by default: reading LinkedIn profiles automatically breaks LinkedIn's terms.
-    enable_linkedin_enrichment: bool = False
+    # Reads the LinkedIn profile of leads that have a linkedin_url. Set to false to turn it off.
+    enable_linkedin_enrichment: bool = True
     # Comma-separated inboxes you own. Warmup sends only to these, and to nobody when empty.
     warmup_seed_addresses: str = ""
     max_emails_per_mailbox_per_day: int = 50

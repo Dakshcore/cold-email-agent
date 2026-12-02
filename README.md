@@ -23,7 +23,7 @@ Say these out loud before relying on them:
 
 - **Lead targeting**: a campaign send goes to every lead that is verified or enriched and has not had that campaign yet, 50 per run. There is no way yet to pick which leads belong to which campaign.
 - **Warmup**: sends only to inboxes you list in `WARMUP_SEED_ADDRESSES`. It is not scheduled and has not been tested.
-- **LinkedIn enrichment**: off by default (`ENABLE_LINKEDIN_ENRICHMENT=false`). Reading profiles automatically breaks LinkedIn's terms.
+- **LinkedIn enrichment**: on by default and runs every 6 hours for leads that have a LinkedIn URL. It has not been tested against LinkedIn. Automated profile reading is against LinkedIn's terms; set `ENABLE_LINKEDIN_ENRICHMENT=false` to turn it off.
 - **Company website enrichment**: guesses the domain from the company name (`Acme Ltd` becomes `acmeltd.com`), so it is often wrong.
 - **Stubs**: OSINT research returns nothing. The LinkedIn step of multi-channel sequences does nothing. CRM sync, DNS setup, DeepL translation and the Hunter email finder are thin wrappers that have not been run against the real services.
 - **Not tested here**: the Docker build, a real call to the Claude API, real SMTP and IMAP servers, and the dashboard against a running API.
