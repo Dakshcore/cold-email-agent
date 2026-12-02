@@ -1,0 +1,29 @@
+import uuid
+from datetime import datetime
+from sqlalchemy import String, Boolean, DateTime, Float, Enum as SAEnum
+from sqlalchemy.dialects.postgresql import UUID, JSONB
+from sqlalchemy.orm import Mapped, mapped_column
+from app.database import Base
+import enum
+
+class LeadStatus(str, enum.Enum):
+    NEW = "new"; VERIFIED = "verified"; INVALID = "invalid"; ENRICHED = "enriched"
+    IN_CAMPAIGN = "in_campaign"; CONTACTED = "contacted"; REPLIED = "replied"
+    UNSUBSCRIBED = "unsubscribed"; BOUNCED = "bounced"
+
+class Lead(Base):
+    __tablename__ = "leads"
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    email: Mapped[str] = mapped_column(String(255), unique=True, index=True)
+    first_name: Mapped[str | None] = mapped_column(String(100))
+    last_name: Mapped[str | None] = mapped_column(String(100))
+    company: Mapped[str | None] = mapped_column(String(255))
+    title: Mapped[str | None] = mapped_column(String(255))
+    linkedin_url: Mapped[str | None] = mapped_column(String(500))
+    status: Mapped[LeadStatus] = mapped_column(SAEnum(LeadStatus), default=LeadStatus.NEW)
+    email_verified: Mapped[bool] = mapped_column(Boolean, default=False)
+    verification_score: Mapped[float | None] = mapped_column(Float)
+    enrichment_data: Mapped[dict | None] = mapped_column(JSONB, default=dict)
+    do_not_contact: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

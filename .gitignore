@@ -1,9 +1,13 @@
-# Personal data about prospects stays local
-data/
-campaigns/*
-!campaigns/_template/
-
+.env
 __pycache__/
 *.pyc
-.env
-.claude/settings.local.json
+.venv/
+venv/
+node_modules/
+.next/
+dist/
+*.egg-info/
+.pytest_cache/
+pgdata/
+redis-data/
+*.log
