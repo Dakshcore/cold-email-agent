@@ -104,6 +104,7 @@ data/
 campaigns/*
 !campaigns/_template/
 .claude/settings.local.json
+celerybeat-schedule*
 EOF
 
 # ============================================================
@@ -200,6 +201,7 @@ alembic==1.13.2
 pydantic==2.9.2
 pydantic-settings==2.5.2
 celery[redis]==5.4.0
+kombu==5.4.2
 redis==5.1.1
 python-multipart==0.0.9
 aiofiles==24.1.0
@@ -1004,7 +1006,7 @@ from app.models.lead import Lead, LeadStatus
 from app.config import settings
 from app.services.compliance_service import ComplianceService
 from app.services.retry_service import sync_retry, RetryConfig
-from app.services.observability import EMAILS_REPLIED
+from app.services.observability import EMAILS_REPLIED, EMAILS_BOUNCED
 
 logger = logging.getLogger("cold_email_agent")
 
@@ -1027,6 +1029,20 @@ class ReplyHandler:
                 status, data = mail.fetch(num, "(BODY.PEEK[])")
                 if status != "OK" or not data or not isinstance(data[0], tuple): continue
                 msg = email.message_from_bytes(data[0][1])
+                bounced_ids = ReplyHandler._bounced_message_ids(msg)
+                if bounced_ids:
+                    # A bounce report from a mail server: the address is dead, so stop emailing it.
+                    result = await db.execute(select(EmailLog).where(EmailLog.message_id.in_(bounced_ids)).order_by(EmailLog.sent_at.desc()))
+                    log = result.scalars().first()
+                    if log:
+                        if not log.bounced: log.bounced = True; EMAILS_BOUNCED.inc()
+                        lead = await db.get(Lead, log.lead_id)
+                        if lead:
+                            await ComplianceService.stop_sequences(lead.id, db)
+                            if lead.status != LeadStatus.UNSUBSCRIBED: lead.status = LeadStatus.BOUNCED
+                        await db.commit()
+                        mail.store(num, "+FLAGS", "\\Seen")
+                    continue
                 ids = re.findall(r"<[^<>\s]+>", f"{msg.get('In-Reply-To', '')} {msg.get('References', '')}")
                 if not ids: continue
                 result = await db.execute(select(EmailLog).where(EmailLog.message_id.in_(ids)).order_by(EmailLog.sent_at.desc()))
@@ -1045,6 +1061,29 @@ class ReplyHandler:
                 mail.store(num, "+FLAGS", "\\Seen")
             mail.close(); mail.logout()
         except Exception as e: logger.warning("Reply check error: %s", e)
+
+    @staticmethod
+    def _bounced_message_ids(msg) -> list[str]:
+        """Message-IDs of the email a delivery report says could not be delivered.
+        Empty unless this is a report of a permanent failure (not a delay or a success receipt)."""
+        if msg.get_content_type() != "multipart/report" or str(msg.get_param("report-type", "")).lower() != "delivery-status": return []
+        failed = False; ids = []
+        for part in msg.walk():
+            kind = part.get_content_type()
+            if kind == "message/delivery-status":
+                payload = part.get_payload()
+                text = "\n".join(p.as_string() for p in payload) if isinstance(payload, list) else str(payload)
+                if re.search(r"^Action:\s*failed", text, re.I | re.M) and re.search(r"^Status:\s*5\.", text, re.I | re.M): failed = True
+            elif kind == "message/rfc822":
+                payload = part.get_payload()
+                original = payload[0] if isinstance(payload, list) and payload else None
+                if original is not None and original.get("Message-ID"): ids.append(original["Message-ID"].strip())
+            elif kind == "text/rfc822-headers":
+                payload = part.get_payload(decode=True)
+                text = payload.decode("utf-8", "replace") if payload else str(part.get_payload())
+                found = email.message_from_string(text).get("Message-ID")
+                if found: ids.append(found.strip())
+        return ids if failed else []
 
     @staticmethod
     def _get_email_body(msg) -> str:
@@ -2107,12 +2146,15 @@ from celery import Celery
 from celery.schedules import crontab
 from app.config import settings
 
-celery_app = Celery("cold_email_agent", broker=settings.celery_broker_url, backend=settings.redis_url)
+celery_app = Celery("cold_email_agent", broker=settings.celery_broker_url, backend=settings.redis_url,
+    # Without this the worker starts with no tasks registered and discards every message.
+    include=["app.tasks.send_emails", "app.tasks.process_sequences", "app.tasks.enrich_leads", "app.tasks.check_replies",
+             "app.tasks.reset_counts", "app.tasks.ab_test_tasks", "app.tasks.intent_tasks"])
 celery_app.conf.update(task_serializer="json", accept_content=["json"], result_serializer="json", timezone="UTC", enable_utc=True)
 
 celery_app.conf.beat_schedule = {
     "process-sequences-every-hour": {"task":"app.tasks.process_sequences.process_sequences_task","schedule":crontab(minute=0)},
-    "enrich-leads-every-6-hours": {"task":"app.tasks.enrich_leads.enrich_new_leads","schedule":crontab(hour="*/6")},
+    "enrich-leads-every-6-hours": {"task":"app.tasks.enrich_leads.enrich_new_leads","schedule":crontab(minute=0, hour="*/6")},
     "check-replies-every-5-minutes": {"task":"app.tasks.check_replies.check_replies_task","schedule":crontab(minute="*/5")},
     "reset-mailbox-counts-daily": {"task":"app.tasks.reset_counts.reset_mailbox_counts","schedule":crontab(hour=0, minute=0)},
     "check-ab-test-winners-hourly": {"task":"app.tasks.ab_test_tasks.check_ab_test_winners","schedule":crontab(minute=30)},
@@ -2845,6 +2887,23 @@ def test_quoted_original_does_not_trigger_opt_out():
     assert asyncio.run(ReplyHandler.classify(body)) == "neutral"
 
 
+def _report(action, status, with_original=True):
+    import email
+    raw = ("From: MAILER-DAEMON@mail.example.com\nTo: sender@example.com\nSubject: Undelivered Mail Returned to Sender\n"
+           'MIME-Version: 1.0\nContent-Type: multipart/report; report-type=delivery-status; boundary="B"\n\n'
+           "--B\nContent-Type: text/plain\n\nThis is the mail system.\n\n"
+           f"--B\nContent-Type: message/delivery-status\n\nReporting-MTA: dns; mail.example.com\n\nFinal-Recipient: rfc822; nobody@example.com\nAction: {action}\nStatus: {status}\n\n")
+    if with_original: raw += "--B\nContent-Type: message/rfc822\n\nMessage-ID: <abc123@coldemail.local>\nSubject: Hi\n\nBody\n\n"
+    return email.message_from_string(raw + "--B--\n")
+
+def test_bounce_report_gives_the_original_message_id():
+    assert ReplyHandler._bounced_message_ids(_report("failed", "5.1.1")) == ["<abc123@coldemail.local>"]
+
+def test_delay_notice_and_normal_mail_are_not_bounces():
+    import email
+    assert ReplyHandler._bounced_message_ids(_report("delayed", "4.4.1")) == []
+    assert ReplyHandler._bounced_message_ids(email.message_from_string("Subject: Re: Hi\n\nSounds good")) == []
+
 def test_out_of_office_is_recognised():
     assert asyncio.run(ReplyHandler.classify("I am out of the office until Monday.")) == "out_of_office"
 
@@ -3019,7 +3078,7 @@ This repo holds two things:
 - **Campaigns**: multi-step sequences with a delay per step, A/B subject tests, a review queue for approving emails before they go out.
 - **Sending**: SMTP with a pause between emails, retries on connection errors, a circuit breaker, a daily cap per mailbox.
 - **Opt-out**: every email has the sender's name and postal address, an unsubscribe link and one-click `List-Unsubscribe` headers. Leads who unsubscribe, bounce, or reply asking to stop are never emailed again, by any route.
-- **Replies**: reads the inbox over IMAP, matches replies to sent emails, stops the sequence for anyone who answers.
+- **Replies**: reads the inbox over IMAP, matches replies to sent emails, stops the sequence for anyone who answers. Bounce reports from mail servers mark the lead as bounced.
 - **Tracking**: opens and clicks. A click link only redirects to a URL that was in the email that was sent.
 - **Dashboard**: login, leads, campaigns, review queue and analytics.
 - **Access**: every data route needs a login token or an API key. Metrics too.
@@ -3033,7 +3092,7 @@ Say these out loud before relying on them:
 - **LinkedIn enrichment**: on by default and runs every 6 hours for leads that have a LinkedIn URL. It has not been tested against LinkedIn. Automated profile reading is against LinkedIn's terms; set `ENABLE_LINKEDIN_ENRICHMENT=false` to turn it off.
 - **Company website enrichment**: guesses the domain from the company name (`Acme Ltd` becomes `acmeltd.com`), so it is often wrong.
 - **Stubs**: OSINT research returns nothing. The LinkedIn step of multi-channel sequences does nothing. CRM sync, DNS setup, DeepL translation and the Hunter email finder are thin wrappers that have not been run against the real services.
-- **Not tested here**: the Docker build, a real call to the Claude API, real SMTP and IMAP servers, and the dashboard against a running API.
+- **Not tested here**: a real call to the Claude API, an outside mail provider such as Gmail or Outlook, and the dashboard pages beyond the login page loading. The stack has been run in Docker Compose against a local Postfix and Dovecot server: send, follow-up, tracking, replies, bounce reports and unsubscribe.
 - **No database migrations**: tables are created at start-up. Changing a model on a database that already has data needs a manual change.
 
 ## Before you send anything

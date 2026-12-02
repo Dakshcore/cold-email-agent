@@ -111,6 +111,23 @@ def test_quoted_original_does_not_trigger_opt_out():
     assert asyncio.run(ReplyHandler.classify(body)) == "neutral"
 
 
+def _report(action, status, with_original=True):
+    import email
+    raw = ("From: MAILER-DAEMON@mail.example.com\nTo: sender@example.com\nSubject: Undelivered Mail Returned to Sender\n"
+           'MIME-Version: 1.0\nContent-Type: multipart/report; report-type=delivery-status; boundary="B"\n\n'
+           "--B\nContent-Type: text/plain\n\nThis is the mail system.\n\n"
+           f"--B\nContent-Type: message/delivery-status\n\nReporting-MTA: dns; mail.example.com\n\nFinal-Recipient: rfc822; nobody@example.com\nAction: {action}\nStatus: {status}\n\n")
+    if with_original: raw += "--B\nContent-Type: message/rfc822\n\nMessage-ID: <abc123@coldemail.local>\nSubject: Hi\n\nBody\n\n"
+    return email.message_from_string(raw + "--B--\n")
+
+def test_bounce_report_gives_the_original_message_id():
+    assert ReplyHandler._bounced_message_ids(_report("failed", "5.1.1")) == ["<abc123@coldemail.local>"]
+
+def test_delay_notice_and_normal_mail_are_not_bounces():
+    import email
+    assert ReplyHandler._bounced_message_ids(_report("delayed", "4.4.1")) == []
+    assert ReplyHandler._bounced_message_ids(email.message_from_string("Subject: Re: Hi\n\nSounds good")) == []
+
 def test_out_of_office_is_recognised():
     assert asyncio.run(ReplyHandler.classify("I am out of the office until Monday.")) == "out_of_office"
 

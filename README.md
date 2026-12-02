@@ -12,7 +12,7 @@ This repo holds two things:
 - **Campaigns**: multi-step sequences with a delay per step, A/B subject tests, a review queue for approving emails before they go out.
 - **Sending**: SMTP with a pause between emails, retries on connection errors, a circuit breaker, a daily cap per mailbox.
 - **Opt-out**: every email has the sender's name and postal address, an unsubscribe link and one-click `List-Unsubscribe` headers. Leads who unsubscribe, bounce, or reply asking to stop are never emailed again, by any route.
-- **Replies**: reads the inbox over IMAP, matches replies to sent emails, stops the sequence for anyone who answers.
+- **Replies**: reads the inbox over IMAP, matches replies to sent emails, stops the sequence for anyone who answers. Bounce reports from mail servers mark the lead as bounced.
 - **Tracking**: opens and clicks. A click link only redirects to a URL that was in the email that was sent.
 - **Dashboard**: login, leads, campaigns, review queue and analytics.
 - **Access**: every data route needs a login token or an API key. Metrics too.
@@ -26,7 +26,7 @@ Say these out loud before relying on them:
 - **LinkedIn enrichment**: on by default and runs every 6 hours for leads that have a LinkedIn URL. It has not been tested against LinkedIn. Automated profile reading is against LinkedIn's terms; set `ENABLE_LINKEDIN_ENRICHMENT=false` to turn it off.
 - **Company website enrichment**: guesses the domain from the company name (`Acme Ltd` becomes `acmeltd.com`), so it is often wrong.
 - **Stubs**: OSINT research returns nothing. The LinkedIn step of multi-channel sequences does nothing. CRM sync, DNS setup, DeepL translation and the Hunter email finder are thin wrappers that have not been run against the real services.
-- **Not tested here**: the Docker build, a real call to the Claude API, real SMTP and IMAP servers, and the dashboard against a running API.
+- **Not tested here**: a real call to the Claude API, an outside mail provider such as Gmail or Outlook, and the dashboard pages beyond the login page loading. The stack has been run in Docker Compose against a local Postfix and Dovecot server: send, follow-up, tracking, replies, bounce reports and unsubscribe.
 - **No database migrations**: tables are created at start-up. Changing a model on a database that already has data needs a manual change.
 
 ## Before you send anything
