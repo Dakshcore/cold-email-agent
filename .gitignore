@@ -11,3 +11,9 @@ dist/
 pgdata/
 redis-data/
 *.log
+
+# Personal data about prospects stays local
+data/
+campaigns/*
+!campaigns/_template/
+.claude/settings.local.json

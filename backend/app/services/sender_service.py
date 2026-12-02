@@ -1,4 +1,4 @@
-import asyncio, smtplib, uuid, re
+import asyncio, functools, smtplib, uuid, re
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from datetime import datetime, timezone
@@ -31,7 +31,7 @@ class SenderService:
         msg.attach(MIMEText(body_text, "plain")); msg.attach(MIMEText(body_html, "html"))
         loop = asyncio.get_event_loop()
         try:
-            await loop.run_in_executor(None, sync_retry, SenderService._smtp_send, msg, sh, sp, su, pw, retry_config=RetryConfig(max_retries=3, base_delay=2.0), circuit_breaker_name="smtp", retryable_exceptions=(smtplib.SMTPException, ConnectionError, TimeoutError))
+            await loop.run_in_executor(None, functools.partial(sync_retry,SenderService._smtp_send, msg, sh, sp, su, pw, retry_config=RetryConfig(max_retries=3, base_delay=2.0), circuit_breaker_name="smtp", retryable_exceptions=(smtplib.SMTPException, ConnectionError, TimeoutError)))
             EMAILS_SENT.labels(status="success").inc()
             log = EmailLog(lead_id=lead.id, campaign_id=campaign_id, subject=subject, body_html=body_html, body_text=body_text, message_id=msg["Message-ID"], sent_at=datetime.now(timezone.utc))
             db.add(log)
