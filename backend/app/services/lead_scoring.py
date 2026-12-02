@@ -13,9 +13,10 @@ class LeadScoring:
             score += LeadScoring.WEIGHTS["has_title"]; breakdown["has_title"] = LeadScoring.WEIGHTS["has_title"]
             if any(dm in lead.title.lower() for dm in LeadScoring.DECISION_MAKER_TITLES): score += LeadScoring.WEIGHTS["decision_maker_title"]; breakdown["decision_maker_title"] = LeadScoring.WEIGHTS["decision_maker_title"]
         enrichment = lead.enrichment_data or {}
-        company_size = enrichment.get("company_size", 0)
+        company_size = enrichment.get("company_size") or 0
+        if not isinstance(company_size, (int, float)): company_size = 0
         if ideal_company_size[0] <= company_size <= ideal_company_size[1]: score += LeadScoring.WEIGHTS["company_size"]; breakdown["company_size"] = LeadScoring.WEIGHTS["company_size"]
-        industry = enrichment.get("industry", "")
+        industry = str(enrichment.get("industry") or "")
         if target_industries and any(ti.lower() in industry.lower() for ti in target_industries): score += LeadScoring.WEIGHTS["industry_match"]; breakdown["industry_match"] = LeadScoring.WEIGHTS["industry_match"]
         if enrichment.get("tech_stack"): score += LeadScoring.WEIGHTS["tech_stack_match"]; breakdown["tech_stack_match"] = LeadScoring.WEIGHTS["tech_stack_match"]
         if enrichment.get("recent_funding"): score += LeadScoring.WEIGHTS["recent_funding"]; breakdown["recent_funding"] = LeadScoring.WEIGHTS["recent_funding"]

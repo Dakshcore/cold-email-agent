@@ -1,5 +1,5 @@
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from sqlalchemy import String, DateTime, ForeignKey, Float, JSON
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -16,8 +16,8 @@ class ABTest(Base):
     status: Mapped[str] = mapped_column(String(50), default="running")
     winner_variant: Mapped[str | None] = mapped_column(String(10))
     confidence_level: Mapped[float | None] = mapped_column(Float)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
-    completed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 class ABTestAssignment(Base):
     __tablename__ = "ab_test_assignments"
@@ -26,4 +26,4 @@ class ABTestAssignment(Base):
     lead_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("leads.id"))
     variant: Mapped[str] = mapped_column(String(10))
     email_log_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("email_logs.id"), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))

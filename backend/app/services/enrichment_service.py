@@ -1,5 +1,4 @@
 import asyncio, httpx
-from playwright.async_api import async_playwright
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.lead import Lead, LeadStatus
 from app.config import settings
@@ -8,6 +7,7 @@ class EnrichmentService:
     def __init__(self): self.browser = None; self.context = None; self.playwright = None
 
     async def start_browser(self):
+        from playwright.async_api import async_playwright
         self.playwright = await async_playwright().start()
         self.browser = await self.playwright.chromium.launch(headless=True)
         self.context = await self.browser.new_context(user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
@@ -19,11 +19,11 @@ class EnrichmentService:
 
     async def enrich_lead(self, lead: Lead, db: AsyncSession) -> dict:
         enrichment = {}
-        if lead.linkedin_url:
+        if lead.linkedin_url and settings.enable_linkedin_enrichment:
             if settings.proxycurl_api_key: linkedin_data = await self._scrape_linkedin_api(lead.linkedin_url)
             else: linkedin_data = await self._scrape_linkedin(lead.linkedin_url)
             enrichment.update(linkedin_data)
-        if lead.company:
+        if lead.company and settings.firecrawl_api_key:
             company_data = await self._scrape_company(lead.company)
             enrichment.update(company_data)
         lead.enrichment_data = enrichment; lead.status = LeadStatus.ENRICHED
@@ -65,8 +65,9 @@ class EnrichmentService:
         except: return {"company_website_content":"Not available"}
 
     async def batch_enrich(self, leads: list[Lead], db: AsyncSession):
-        await self.start_browser()
+        use_browser = settings.enable_linkedin_enrichment and not settings.proxycurl_api_key
+        if use_browser: await self.start_browser()
         tasks = [self.enrich_lead(lead, db) for lead in leads]
         results = await asyncio.gather(*tasks, return_exceptions=True)
-        await self.stop_browser()
+        if use_browser: await self.stop_browser()
         return results

@@ -6,7 +6,8 @@ class SpamPrevention:
     @staticmethod
     def calculate_spam_score(subject: str, body: str) -> dict:
         text = f"{subject} {body}".lower()
-        flagged = [w for w in SpamPrevention.SPAM_WORDS if w in text]
+        # Whole words only, so "profit" does not flag "profitable" and "winner" does not flag "winners".
+        flagged = sorted(w for w in SpamPrevention.SPAM_WORDS if re.search(r"(?<!\w)" + re.escape(w) + r"(?!\w)", text))
         score = len(flagged) * 2
         caps_ratio = sum(1 for c in subject if c.isupper()) / max(len(subject), 1)
         if caps_ratio > 0.5: score += 5; flagged.append("EXCESSIVE_CAPS")

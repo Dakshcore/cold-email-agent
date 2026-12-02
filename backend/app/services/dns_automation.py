@@ -18,7 +18,7 @@ class DNSAutomation:
         results = {}
         for name, (rtype, rname) in {"SPF":("TXT","@"),"DMARC":("TXT","_dmarc")}.items():
             try:
-                answers = dns.resolver.resolve(f"{rname}.{domain}", rtype)
+                answers = dns.resolver.resolve(domain if rname == "@" else f"{rname}.{domain}", rtype)
                 results[name] = {"status":"ok","records":[str(a) for a in answers]}
             except Exception as e: results[name] = {"status":"missing","error":str(e)}
         return results

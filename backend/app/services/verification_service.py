@@ -1,12 +1,16 @@
+import asyncio
 from email_validator import validate_email, EmailNotValidError
+from app.config import settings
 from app.models.lead import Lead, LeadStatus
 
 class VerificationService:
     @staticmethod
     async def verify_email(email: str) -> dict:
+        """Check the address format and, when VERIFY_MX is on, that its domain accepts mail.
+        This does not prove the mailbox itself exists."""
         try:
-            valid = validate_email(email, check_deliverability=False)
-            return {"valid": True, "score": 0.9, "suggestion": None}
+            await asyncio.to_thread(validate_email, email, check_deliverability=settings.verify_mx)
+            return {"valid": True, "score": 0.9 if settings.verify_mx else 0.5, "suggestion": None}
         except EmailNotValidError as e:
             return {"valid": False, "score": 0.0, "suggestion": str(e)}
 

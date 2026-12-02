@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, and_
 from app.models.lead import Lead
@@ -18,14 +18,14 @@ class AnalyticsService:
         return {"total_leads":total_leads,"total_sent":total_sent,"total_opened":total_opened,"total_clicked":total_clicked,"total_replied":total_replied,"total_bounced":total_bounced,"total_meetings":total_meetings,"open_rate":round((total_opened/total_sent*100) if total_sent>0 else 0,1),"click_rate":round((total_clicked/total_sent*100) if total_sent>0 else 0,1),"reply_rate":round((total_replied/total_sent*100) if total_sent>0 else 0,1),"bounce_rate":round((total_bounced/total_sent*100) if total_sent>0 else 0,1)}
 
     @staticmethod
-    async def get_campaign_performance(campaign_id: str, db: AsyncSession) -> dict:
+    async def get_campaign_performance(campaign_id, db: AsyncSession) -> dict:
         total_sent = (await db.execute(select(func.count(EmailLog.id)).where(EmailLog.campaign_id == campaign_id))).scalar()
         total_opened = (await db.execute(select(func.count(EmailLog.id)).where(and_(EmailLog.campaign_id == campaign_id, EmailLog.opened == True)))).scalar()
         total_clicked = (await db.execute(select(func.count(EmailLog.id)).where(and_(EmailLog.campaign_id == campaign_id, EmailLog.clicked == True)))).scalar()
         total_replied = (await db.execute(select(func.count(EmailLog.id)).where(and_(EmailLog.campaign_id == campaign_id, EmailLog.replied == True)))).scalar()
         time_series = []
         for i in range(30):
-            date = datetime.utcnow() - timedelta(days=29-i)
+            date = datetime.now(timezone.utc) - timedelta(days=29-i)
             day_start = date.replace(hour=0,minute=0,second=0); day_end = date.replace(hour=23,minute=59,second=59)
             day_sent = (await db.execute(select(func.count(EmailLog.id)).where(and_(EmailLog.campaign_id == campaign_id, EmailLog.sent_at >= day_start, EmailLog.sent_at <= day_end)))).scalar()
             day_opened = (await db.execute(select(func.count(EmailLog.id)).where(and_(EmailLog.campaign_id == campaign_id, EmailLog.opened == True, EmailLog.opened_at >= day_start, EmailLog.opened_at <= day_end)))).scalar()

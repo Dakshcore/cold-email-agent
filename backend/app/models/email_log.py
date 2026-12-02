@@ -1,5 +1,5 @@
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from sqlalchemy import String, Boolean, DateTime, ForeignKey, Text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -14,10 +14,10 @@ class EmailLog(Base):
     body_html: Mapped[str] = mapped_column(Text)
     body_text: Mapped[str] = mapped_column(Text)
     message_id: Mapped[str | None] = mapped_column(String(500))
-    sent_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    sent_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     opened: Mapped[bool] = mapped_column(Boolean, default=False)
-    opened_at: Mapped[datetime | None] = mapped_column(DateTime)
+    opened_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     clicked: Mapped[bool] = mapped_column(Boolean, default=False)
-    clicked_at: Mapped[datetime | None] = mapped_column(DateTime)
+    clicked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     replied: Mapped[bool] = mapped_column(Boolean, default=False)
     bounced: Mapped[bool] = mapped_column(Boolean, default=False)

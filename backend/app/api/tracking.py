@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import RedirectResponse, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
@@ -14,5 +14,6 @@ async def track_open(tracking_id: str, db: AsyncSession = Depends(get_db)):
 
 @router.get("/click/{tracking_id}")
 async def track_click(tracking_id: str, url: str, db: AsyncSession = Depends(get_db)):
-    await TrackingService.record_click(tracking_id, db)
+    # Redirect only to a link that was really in that email. Anything else would make this an open redirect.
+    if not await TrackingService.record_click(tracking_id, url, db): raise HTTPException(status_code=404, detail="Unknown link")
     return RedirectResponse(url=url)

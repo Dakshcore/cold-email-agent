@@ -1,7 +1,7 @@
 import asyncio
 from celery import shared_task
 from app.tasks.celery_app import celery_app
-from app.database import async_session
+from app.database import async_session, run_task
 from app.models.lead import Lead, LeadStatus
 from app.services.enrichment_service import EnrichmentService
 from sqlalchemy import select
@@ -15,4 +15,4 @@ def enrich_new_leads():
             if leads:
                 enricher = EnrichmentService()
                 await enricher.batch_enrich(leads, db)
-    asyncio.run(_run())
+    run_task(_run)

@@ -1,4 +1,6 @@
 import uuid
+from urllib.parse import urlencode
+from app.config import settings
 from datetime import datetime, timedelta, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.meeting import Meeting
@@ -7,7 +9,11 @@ from app.models.lead import Lead
 class MeetingService:
     @staticmethod
     async def generate_booking_link(lead: Lead) -> str:
-        return f"https://calendly.com/your-username/15min?name={lead.first_name}+{lead.last_name}&email={lead.email}"
+        """Prefilled link to the calendar in CALENDLY_URL. Empty when that is not set: there is no link to give."""
+        base = settings.calendly_url.strip()
+        if not base: return ""
+        name = " ".join(p for p in (lead.first_name, lead.last_name) if p)
+        return f"{base}{'&' if '?' in base else '?'}{urlencode({'name': name, 'email': lead.email})}"
 
     @staticmethod
     async def suggest_times(lead: Lead) -> list[dict]:

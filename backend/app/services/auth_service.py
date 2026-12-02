@@ -1,4 +1,4 @@
-import uuid, hashlib, secrets
+import uuid, hashlib, logging, secrets
 from datetime import datetime, timedelta, timezone
 import jwt
 from passlib.context import CryptContext
@@ -8,9 +8,17 @@ from app.models.user import User, Workspace, ApiKey
 from app.config import settings
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+logger = logging.getLogger("cold_email_agent")
+
+def _jwt_secret() -> str:
+    # No built-in default: a secret that ships in the source code lets anyone forge a login.
+    if len(settings.jwt_secret) >= 32: return settings.jwt_secret
+    if settings.jwt_secret: logger.warning("JWT_SECRET is shorter than 32 characters. Use a long random string.")
+    else: logger.warning("JWT_SECRET is not set. Using a random secret: logins stop working when the server restarts.")
+    return settings.jwt_secret or secrets.token_urlsafe(48)
 
 class AuthService:
-    JWT_SECRET = settings.jwt_secret; JWT_ALGORITHM = "HS256"
+    JWT_SECRET = _jwt_secret(); JWT_ALGORITHM = "HS256"
     ACCESS_TOKEN_EXPIRE = 60 * 24; REFRESH_TOKEN_EXPIRE = 60 * 24 * 30
 
     @staticmethod

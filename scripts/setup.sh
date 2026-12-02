@@ -8,7 +8,7 @@ echo "🚀 Setting up Cold Email Agent repository..."
 mkdir -p backend/app/{models,schemas,services,tasks,api,middleware}
 mkdir -p backend/tests
 mkdir -p backend/alembic/versions
-mkdir -p frontend/app/{leads,campaigns/\[id\],analytics,review,components}
+mkdir -p frontend/app/{leads,campaigns/\[id\],analytics,review,login,components}
 mkdir -p frontend/lib
 mkdir -p scripts
 
@@ -16,23 +16,69 @@ mkdir -p scripts
 # .env.example
 # ============================================================
 cat > .env.example << 'EOF'
+# Copy to .env and fill in. Never commit .env.
+
+# --- infrastructure (these defaults match docker-compose.yml)
 DATABASE_URL=postgresql+asyncpg://user:pass@db:5432/coldemail
 REDIS_URL=redis://redis:6379/0
 CELERY_BROKER_URL=redis://redis:6379/1
-JWT_SECRET=generate-a-long-random-string-here-min-32-chars
-OPENAI_API_KEY=sk-...
-ANTHROPIC_API_KEY=sk-ant-...
-FIRECRAWL_API_KEY=fc-...
-PROXYCURL_API_KEY=...
-HUNTER_API_KEY=...
-DEEPL_API_KEY=...
-CLOUDFLARE_API_TOKEN=...
-CLOUDFLARE_ZONE_ID=...
+
+# --- login tokens. Use 32+ random characters. If empty, a random secret is made at
+# start-up and every login stops working when the API restarts.
+JWT_SECRET=
+
+# --- who the email is from. Sending is refused until both are set.
+# Shown in the footer of every email, so they must be true.
+COMPANY_NAME=
+COMPANY_ADDRESS=
+
+# --- outgoing mail
 SMTP_HOST=smtp.gmail.com
 SMTP_PORT=587
 SMTP_USER=your@email.com
 SMTP_PASSWORD=app-password
+
+# --- inbox that replies arrive in. User and password fall back to the SMTP ones.
+IMAP_HOST=imap.gmail.com
+IMAP_USER=
+IMAP_PASSWORD=
+
+# --- links
+# Public address of this API. Open tracking, click tracking and unsubscribe links use it,
+# so in production it must be reachable from the recipient's mail client.
 TRACKING_DOMAIN=http://localhost:8000
+# Where the dashboard runs. Comma-separate several origins.
+FRONTEND_ORIGIN=http://localhost:3000
+# Booking page put into meeting links. Empty means no booking link.
+CALENDLY_URL=
+
+# --- email writing. Without a key, emails are the campaign template with names filled in.
+ANTHROPIC_API_KEY=
+ANTHROPIC_MODEL=claude-sonnet-5-5
+
+# --- sending pace
+MAX_EMAILS_PER_MAILBOX_PER_DAY=50
+MIN_DELAY_BETWEEN_EMAILS=30
+MAX_DELAY_BETWEEN_EMAILS=180
+
+# --- lead checks
+# Look up the mail servers of a lead's domain when verifying an address.
+VERIFY_MX=true
+
+# --- optional extras
+# Company website text for enrichment. Skipped when empty.
+FIRECRAWL_API_KEY=
+# LinkedIn profile enrichment is off by default. Reading profiles automatically breaks
+# LinkedIn's terms; turn it on only if you accept that.
+ENABLE_LINKEDIN_ENRICHMENT=false
+PROXYCURL_API_KEY=
+# Inboxes you own, comma-separated. Warmup mail goes only to these.
+WARMUP_SEED_ADDRESSES=
+DEEPL_API_KEY=
+CLOUDFLARE_API_TOKEN=
+CLOUDFLARE_ZONE_ID=
+OPENAI_API_KEY=
+HUNTER_API_KEY=
 EOF
 
 # ============================================================
@@ -166,11 +212,12 @@ email-validator==2.2.0
 dnspython==2.6.1
 python-dotenv==1.0.1
 playwright==1.47.0
-firecrawl-py==0.0.21
+firecrawl-py==0.0.20
 pytest==8.3.3
 pytest-asyncio==0.24.0
 scipy==1.14.1
 passlib[bcrypt]==1.7.4
+bcrypt==4.0.1
 PyJWT==2.9.0
 prometheus-client==0.20.0
 python-json-logger==2.0.7
@@ -198,9 +245,11 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+asyncpg://user:pass@localhost:5432/coldemail"
     redis_url: str = "redis://localhost:6379/0"
     celery_broker_url: str = "redis://localhost:6379/1"
-    jwt_secret: str = "change-me-in-production-use-a-long-random-string"
+    # Empty means "not set": auth_service then uses a random secret that lasts until restart.
+    jwt_secret: str = ""
     openai_api_key: str = ""
     anthropic_api_key: str = ""
+    anthropic_model: str = "claude-sonnet-5-5"
     firecrawl_api_key: str = ""
     proxycurl_api_key: str = ""
     hunter_api_key: str = ""
@@ -211,13 +260,29 @@ class Settings(BaseSettings):
     smtp_port: int = 587
     smtp_user: str = ""
     smtp_password: str = ""
+    # Inbox that replies arrive in. User and password fall back to the SMTP ones.
+    imap_host: str = "imap.gmail.com"
+    imap_user: str = ""
+    imap_password: str = ""
     tracking_domain: str = "http://localhost:8000"
+    frontend_origin: str = "http://localhost:3000"
+    # Sender identity shown in every email footer. Sending is refused until both are set.
+    company_name: str = ""
+    company_address: str = ""
+    calendly_url: str = ""
+    # Look up the mail servers of a lead's domain when verifying an address.
+    verify_mx: bool = True
+    # Off by default: reading LinkedIn profiles automatically breaks LinkedIn's terms.
+    enable_linkedin_enrichment: bool = False
+    # Comma-separated inboxes you own. Warmup sends only to these, and to nobody when empty.
+    warmup_seed_addresses: str = ""
     max_emails_per_mailbox_per_day: int = 50
     min_delay_between_emails: int = 30
     max_delay_between_emails: int = 180
 
     class Config:
         env_file = ".env"
+        extra = "ignore"
 
 settings = Settings()
 EOF
@@ -226,6 +291,7 @@ EOF
 # backend/app/database.py
 # ============================================================
 cat > backend/app/database.py << 'EOF'
+import asyncio
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase
 from app.config import settings
@@ -239,6 +305,14 @@ class Base(DeclarativeBase):
 async def get_db():
     async with async_session() as session:
         yield session
+
+def run_task(coro_fn):
+    """Run an async task body from a sync Celery task. Pooled connections belong to the
+    event loop that opened them, so drop them before this loop closes."""
+    async def _main():
+        try: return await coro_fn()
+        finally: await engine.dispose()
+    return asyncio.run(_main())
 EOF
 
 # ============================================================
@@ -258,7 +332,7 @@ EOF
 
 cat > backend/app/models/lead.py << 'EOF'
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from sqlalchemy import String, Boolean, DateTime, Float, Enum as SAEnum
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -284,13 +358,13 @@ class Lead(Base):
     verification_score: Mapped[float | None] = mapped_column(Float)
     enrichment_data: Mapped[dict | None] = mapped_column(JSONB, default=dict)
     do_not_contact: Mapped[bool] = mapped_column(Boolean, default=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
 EOF
 
 cat > backend/app/models/campaign.py << 'EOF'
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from sqlalchemy import String, DateTime, Text, JSON
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -305,12 +379,12 @@ class Campaign(Base):
     sender_name: Mapped[str] = mapped_column(String(100))
     sender_email: Mapped[str] = mapped_column(String(255))
     sequence_steps: Mapped[list] = mapped_column(JSON, default=list)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 EOF
 
 cat > backend/app/models/campaign_lead.py << 'EOF'
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from sqlalchemy import String, DateTime, ForeignKey, Integer, Boolean
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -322,14 +396,14 @@ class CampaignLead(Base):
     campaign_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("campaigns.id"))
     lead_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("leads.id"))
     current_step: Mapped[int] = mapped_column(Integer, default=1)
-    last_contacted_at: Mapped[datetime | None] = mapped_column(DateTime)
-    next_contact_at: Mapped[datetime | None] = mapped_column(DateTime)
+    last_contacted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    next_contact_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     active: Mapped[bool] = mapped_column(Boolean, default=True)
 EOF
 
 cat > backend/app/models/email_log.py << 'EOF'
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from sqlalchemy import String, Boolean, DateTime, ForeignKey, Text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -344,18 +418,18 @@ class EmailLog(Base):
     body_html: Mapped[str] = mapped_column(Text)
     body_text: Mapped[str] = mapped_column(Text)
     message_id: Mapped[str | None] = mapped_column(String(500))
-    sent_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    sent_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     opened: Mapped[bool] = mapped_column(Boolean, default=False)
-    opened_at: Mapped[datetime | None] = mapped_column(DateTime)
+    opened_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     clicked: Mapped[bool] = mapped_column(Boolean, default=False)
-    clicked_at: Mapped[datetime | None] = mapped_column(DateTime)
+    clicked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     replied: Mapped[bool] = mapped_column(Boolean, default=False)
     bounced: Mapped[bool] = mapped_column(Boolean, default=False)
 EOF
 
 cat > backend/app/models/mailbox.py << 'EOF'
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from sqlalchemy import String, Integer, Boolean, DateTime, Float
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -374,12 +448,12 @@ class Mailbox(Base):
     sent_today: Mapped[int] = mapped_column(Integer, default=0)
     reputation_score: Mapped[float] = mapped_column(Float, default=100.0)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 EOF
 
 cat > backend/app/models/user.py << 'EOF'
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from sqlalchemy import String, Boolean, DateTime, ForeignKey
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -390,7 +464,7 @@ class Workspace(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     name: Mapped[str] = mapped_column(String(255))
     plan: Mapped[str] = mapped_column(String(50), default="free")
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 class User(Base):
     __tablename__ = "users"
@@ -401,8 +475,8 @@ class User(Base):
     workspace_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workspaces.id"))
     role: Mapped[str] = mapped_column(String(50), default="member")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
-    last_login: Mapped[datetime | None] = mapped_column(DateTime)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    last_login: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 class ApiKey(Base):
     __tablename__ = "api_keys"
@@ -413,13 +487,13 @@ class ApiKey(Base):
     key_prefix: Mapped[str] = mapped_column(String(10))
     scopes: Mapped[str] = mapped_column(String(500), default="read,write")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
-    last_used: Mapped[datetime | None] = mapped_column(DateTime)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    last_used: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 EOF
 
 cat > backend/app/models/ab_test.py << 'EOF'
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from sqlalchemy import String, DateTime, ForeignKey, Float, JSON
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -436,8 +510,8 @@ class ABTest(Base):
     status: Mapped[str] = mapped_column(String(50), default="running")
     winner_variant: Mapped[str | None] = mapped_column(String(10))
     confidence_level: Mapped[float | None] = mapped_column(Float)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
-    completed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 class ABTestAssignment(Base):
     __tablename__ = "ab_test_assignments"
@@ -446,12 +520,12 @@ class ABTestAssignment(Base):
     lead_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("leads.id"))
     variant: Mapped[str] = mapped_column(String(10))
     email_log_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("email_logs.id"), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 EOF
 
 cat > backend/app/models/review_queue.py << 'EOF'
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from sqlalchemy import String, DateTime, ForeignKey, Text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -470,13 +544,13 @@ class ReviewQueue(Base):
     edited_subject: Mapped[str | None] = mapped_column(String(500))
     edited_body: Mapped[str | None] = mapped_column(Text)
     reviewed_by: Mapped[str | None] = mapped_column(String(255))
-    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 EOF
 
 cat > backend/app/models/meeting.py << 'EOF'
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from sqlalchemy import String, DateTime, ForeignKey
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -488,12 +562,12 @@ class Meeting(Base):
     lead_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("leads.id"))
     campaign_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("campaigns.id"), nullable=True)
     calendly_event_id: Mapped[str | None] = mapped_column(String(255))
-    scheduled_at: Mapped[datetime] = mapped_column(DateTime)
+    scheduled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     timezone: Mapped[str] = mapped_column(String(100), default="UTC")
     status: Mapped[str] = mapped_column(String(50), default="scheduled")
     meeting_link: Mapped[str | None] = mapped_column(String(500))
     notes: Mapped[str | None] = mapped_column(String(1000))
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 EOF
 
 # ============================================================
@@ -502,7 +576,7 @@ EOF
 cat > backend/app/schemas/lead.py << 'EOF'
 from pydantic import BaseModel
 from uuid import UUID
-from datetime import datetime
+from datetime import datetime, timezone
 
 class LeadCreate(BaseModel):
     email: str
@@ -521,7 +595,7 @@ EOF
 cat > backend/app/schemas/campaign.py << 'EOF'
 from pydantic import BaseModel
 from uuid import UUID
-from datetime import datetime
+from datetime import datetime, timezone
 
 class CampaignCreate(BaseModel):
     name: str; subject_template: str; body_template: str
@@ -536,15 +610,19 @@ EOF
 # SERVICES
 # ============================================================
 cat > backend/app/services/verification_service.py << 'EOF'
+import asyncio
 from email_validator import validate_email, EmailNotValidError
+from app.config import settings
 from app.models.lead import Lead, LeadStatus
 
 class VerificationService:
     @staticmethod
     async def verify_email(email: str) -> dict:
+        """Check the address format and, when VERIFY_MX is on, that its domain accepts mail.
+        This does not prove the mailbox itself exists."""
         try:
-            valid = validate_email(email, check_deliverability=False)
-            return {"valid": True, "score": 0.9, "suggestion": None}
+            await asyncio.to_thread(validate_email, email, check_deliverability=settings.verify_mx)
+            return {"valid": True, "score": 0.9 if settings.verify_mx else 0.5, "suggestion": None}
         except EmailNotValidError as e:
             return {"valid": False, "score": 0.0, "suggestion": str(e)}
 
@@ -561,27 +639,57 @@ EOF
 cat > backend/app/services/lead_service.py << 'EOF'
 import csv, io
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, func
 from app.models.lead import Lead, LeadStatus
+from app.models.campaign_lead import CampaignLead
 from app.services.verification_service import VerificationService
+from app.services.observability import LEADS_IMPORTED
+
+class LeadImportError(ValueError):
+    """The uploaded file cannot be read as a lead list."""
 
 class LeadService:
     @staticmethod
-    async def import_csv(file_content: bytes, db: AsyncSession) -> list[Lead]:
-        reader = csv.DictReader(io.StringIO(file_content.decode()))
-        leads = []
+    async def import_csv(file_content: bytes, db: AsyncSession) -> dict:
+        try: text = file_content.decode("utf-8-sig")
+        except UnicodeDecodeError: raise LeadImportError("File is not UTF-8 text")
+        reader = csv.DictReader(io.StringIO(text))
+        columns = {(c or "").strip().lower(): c for c in (reader.fieldnames or [])}
+        if "email" not in columns: raise LeadImportError("CSV needs an 'email' column")
+        def cell(row, name):
+            value = row.get(columns.get(name, name)) or ""
+            return value.strip() or None
+        rows = []; seen = set(); skipped = 0
         for row in reader:
-            lead = Lead(email=row.get("email","").strip(), first_name=row.get("first_name","").strip() or None,
-                last_name=row.get("last_name","").strip() or None, company=row.get("company","").strip() or None,
-                title=row.get("title","").strip() or None, linkedin_url=row.get("linkedin_url","").strip() or None)
+            address = cell(row, "email")
+            if not address or address.lower() in seen: skipped += 1; continue
+            seen.add(address.lower()); rows.append((address, row))
+        existing = set()
+        if seen:
+            result = await db.execute(select(func.lower(Lead.email)).where(func.lower(Lead.email).in_(seen)))
+            existing = set(result.scalars().all())
+        leads = []
+        for address, row in rows:
+            if address.lower() in existing: skipped += 1; continue
+            lead = Lead(email=address, first_name=cell(row, "first_name"), last_name=cell(row, "last_name"), company=cell(row, "company"),
+                title=cell(row, "title"), linkedin_url=cell(row, "linkedin_url"))
             db.add(lead); leads.append(lead)
         await db.commit()
         await VerificationService.verify_leads(leads, db)
-        return leads
+        if leads: LEADS_IMPORTED.inc(len(leads))
+        return {"leads": leads, "skipped": skipped}
 
     @staticmethod
     async def get_verified_leads(db: AsyncSession, limit: int = 100) -> list[Lead]:
         result = await db.execute(select(Lead).where(Lead.status == LeadStatus.VERIFIED, Lead.do_not_contact == False).limit(limit))
+        return result.scalars().all()
+
+    @staticmethod
+    async def get_sendable_leads(db: AsyncSession, campaign_id, limit: int = 50) -> list[Lead]:
+        """Verified or enriched leads that have not opted out and that this campaign has not emailed."""
+        already = select(CampaignLead.lead_id).where(CampaignLead.campaign_id == campaign_id)
+        result = await db.execute(select(Lead).where(Lead.status.in_([LeadStatus.VERIFIED, LeadStatus.ENRICHED]), Lead.do_not_contact == False,
+            Lead.id.not_in(already)).order_by(Lead.created_at).limit(limit))
         return result.scalars().all()
 
     @staticmethod
@@ -592,7 +700,6 @@ EOF
 
 cat > backend/app/services/enrichment_service.py << 'EOF'
 import asyncio, httpx
-from playwright.async_api import async_playwright
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.lead import Lead, LeadStatus
 from app.config import settings
@@ -601,6 +708,7 @@ class EnrichmentService:
     def __init__(self): self.browser = None; self.context = None; self.playwright = None
 
     async def start_browser(self):
+        from playwright.async_api import async_playwright
         self.playwright = await async_playwright().start()
         self.browser = await self.playwright.chromium.launch(headless=True)
         self.context = await self.browser.new_context(user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
@@ -612,11 +720,11 @@ class EnrichmentService:
 
     async def enrich_lead(self, lead: Lead, db: AsyncSession) -> dict:
         enrichment = {}
-        if lead.linkedin_url:
+        if lead.linkedin_url and settings.enable_linkedin_enrichment:
             if settings.proxycurl_api_key: linkedin_data = await self._scrape_linkedin_api(lead.linkedin_url)
             else: linkedin_data = await self._scrape_linkedin(lead.linkedin_url)
             enrichment.update(linkedin_data)
-        if lead.company:
+        if lead.company and settings.firecrawl_api_key:
             company_data = await self._scrape_company(lead.company)
             enrichment.update(company_data)
         lead.enrichment_data = enrichment; lead.status = LeadStatus.ENRICHED
@@ -658,24 +766,51 @@ class EnrichmentService:
         except: return {"company_website_content":"Not available"}
 
     async def batch_enrich(self, leads: list[Lead], db: AsyncSession):
-        await self.start_browser()
+        use_browser = settings.enable_linkedin_enrichment and not settings.proxycurl_api_key
+        if use_browser: await self.start_browser()
         tasks = [self.enrich_lead(lead, db) for lead in leads]
         results = await asyncio.gather(*tasks, return_exceptions=True)
-        await self.stop_browser()
+        if use_browser: await self.stop_browser()
         return results
 EOF
 
 cat > backend/app/services/email_generator.py << 'EOF'
-import json, anthropic
+import asyncio, html, json, logging, re
+import anthropic
 from jinja2 import Template
 from app.config import settings
 from app.models.lead import Lead
 from app.models.campaign import Campaign
 
+logger = logging.getLogger("cold_email_agent")
+
 class EmailGenerator:
-    def __init__(self): self.client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
+    def __init__(self):
+        # Without a key there is no model to call: the campaign's own templates are used as written.
+        self.client = anthropic.Anthropic(api_key=settings.anthropic_api_key) if settings.anthropic_api_key else None
+
+    @staticmethod
+    def _from_templates(lead: Lead, campaign: Campaign) -> dict:
+        body = Template(campaign.body_template).render(lead=lead)
+        return {"subject":Template(campaign.subject_template).render(lead=lead),"body_text":body,"body_html":EmailGenerator._to_html(body)}
+
+    @staticmethod
+    def _to_html(text: str) -> str:
+        return "".join(f"<p>{html.escape(p).replace(chr(10), '<br>')}</p>" for p in re.split(r"\n\s*\n", text.strip()) if p)
+
+    @staticmethod
+    def _parse(text: str) -> dict | None:
+        """Read the JSON object out of a model reply, with or without a code fence around it."""
+        match = re.search(r"\{.*\}", text, re.S)
+        if not match: return None
+        try: data = json.loads(match.group(0))
+        except ValueError: return None
+        if not isinstance(data, dict) or not all(isinstance(data.get(k), str) and data[k].strip() for k in ("subject", "body_text")): return None
+        if not isinstance(data.get("body_html"), str) or not data["body_html"].strip(): data["body_html"] = EmailGenerator._to_html(data["body_text"])
+        return {"subject":data["subject"],"body_text":data["body_text"],"body_html":data["body_html"]}
 
     async def generate_personalized_email(self, lead: Lead, campaign: Campaign) -> dict:
+        if self.client is None: return EmailGenerator._from_templates(lead, campaign)
         ctx = str(lead.enrichment_data) if lead.enrichment_data else "No enrichment data."
         prompt = f"""You are an expert cold email copywriter. Write a highly personalized cold email.
 Campaign subject: {campaign.subject_template}
@@ -683,17 +818,22 @@ Campaign body: {campaign.body_template}
 Prospect: {lead.first_name} {lead.last_name}, {lead.title} at {lead.company}
 Enrichment: {ctx}
 Instructions: Under 120 words. Sound human. One clear CTA. No phrases like "I hope this email finds you well" or "delve into".
+Use only facts given above. Do not invent anything about the prospect or the sender.
 Output JSON: {{"subject": "...", "body_text": "...", "body_html": "..."}}"""
-        response = self.client.messages.create(model="claude-3-5-sonnet-20241022", max_tokens=500, temperature=0.7, messages=[{"role":"user","content":prompt}])
-        try: return json.loads(response.content[0].text)
-        except:
-            return {"subject":Template(campaign.subject_template).render(lead=lead),"body_text":Template(campaign.body_template).render(lead=lead),"body_html":f"<p>{Template(campaign.body_template).render(lead=lead)}</p>"}
+        try:
+            response = await asyncio.to_thread(self.client.messages.create, model=settings.anthropic_model, max_tokens=4000, messages=[{"role":"user","content":prompt}])
+            text = "".join(b.text for b in response.content if getattr(b, "type", "text") == "text")
+        except Exception as e:
+            logger.warning("Email generation failed, using the campaign template: %s", e); text = ""
+        return EmailGenerator._parse(text) or EmailGenerator._from_templates(lead, campaign)
 EOF
 
 cat > backend/app/services/sender_service.py << 'EOF'
-import asyncio, functools, smtplib, uuid, re
+import asyncio, functools, html, logging, smtplib, uuid, re
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from email.utils import formatdate
+from urllib.parse import quote
 from datetime import datetime, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
@@ -705,17 +845,38 @@ from app.services.compliance_service import ComplianceService
 from app.services.retry_service import sync_retry, RetryConfig
 from app.services.observability import track_latency, SMTP_SEND_DURATION, EMAILS_SENT, EMAILS_BOUNCED
 
+logger = logging.getLogger("cold_email_agent")
+
+# Leads in these states are never emailed, whatever asked for the send.
+BLOCKED_STATUSES = (LeadStatus.UNSUBSCRIBED, LeadStatus.BOUNCED, LeadStatus.INVALID)
+
+class SuppressedLeadError(Exception):
+    """Raised when a send is attempted to a lead who opted out, bounced or has a bad address."""
+
+def message_id_for(tracking_id: str) -> str:
+    return f"<{tracking_id}@coldemail.local>"
+
 class SenderService:
+    @staticmethod
+    def can_email(lead: Lead) -> bool:
+        return not lead.do_not_contact and lead.status not in BLOCKED_STATUSES
+
     @staticmethod
     @track_latency(SMTP_SEND_DURATION)
     async def send_email(lead: Lead, campaign_id: uuid.UUID | None, subject: str, body_html: str, body_text: str, db: AsyncSession):
+        # Both checks run before anything touches SMTP and neither marks the lead as bounced.
+        if not SenderService.can_email(lead): raise SuppressedLeadError(f"Lead {lead.id} must not be emailed (opted out, bounced or invalid)")
+        ComplianceService.require_identity()
         tracking_id = str(uuid.uuid4())
         spam_check = SpamPrevention.calculate_spam_score(subject, body_text)
-        if not spam_check["pass"]: print(f"Spam warning for {lead.email}: score={spam_check['score']}")
+        if not spam_check["pass"]: logger.warning("Spam warning for lead %s: score=%s", lead.id, spam_check["score"])
         body_html = SenderService._inject_tracking(body_html, tracking_id)
         body_html = ComplianceService.inject_compliance_footer(body_html, str(lead.id))
+        unsubscribe_url = ComplianceService.unsubscribe_url(str(lead.id))
+        body_text = f"{body_text}\n\n--\n{settings.company_name.strip()}\n{settings.company_address.strip()}\nUnsubscribe: {unsubscribe_url}"
         msg = MIMEMultipart("alternative")
-        msg["To"] = lead.email; msg["Subject"] = subject; msg["Message-ID"] = f"<{tracking_id}@coldemail.local>"
+        msg["To"] = lead.email; msg["Subject"] = subject; msg["Message-ID"] = message_id_for(tracking_id); msg["Date"] = formatdate(localtime=False)
+        msg["List-Unsubscribe"] = f"<{unsubscribe_url}>"; msg["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
         mailbox = await MailboxService.get_available_mailbox(db)
         if mailbox:
             msg["From"] = mailbox.email; sh, sp = mailbox.smtp_host, mailbox.smtp_port; su, pw = mailbox.smtp_user, mailbox.smtp_password
@@ -724,59 +885,84 @@ class SenderService:
         msg.attach(MIMEText(body_text, "plain")); msg.attach(MIMEText(body_html, "html"))
         loop = asyncio.get_event_loop()
         try:
-            await loop.run_in_executor(None, functools.partial(sync_retry,SenderService._smtp_send, msg, sh, sp, su, pw, retry_config=RetryConfig(max_retries=3, base_delay=2.0), circuit_breaker_name="smtp", retryable_exceptions=(smtplib.SMTPException, ConnectionError, TimeoutError)))
-            EMAILS_SENT.labels(status="success").inc()
-            log = EmailLog(lead_id=lead.id, campaign_id=campaign_id, subject=subject, body_html=body_html, body_text=body_text, message_id=msg["Message-ID"], sent_at=datetime.now(timezone.utc))
-            db.add(log)
-            if lead.status != LeadStatus.REPLIED: lead.status = LeadStatus.CONTACTED
-            if mailbox: await MailboxService.increment_sent_count(mailbox.id, db)
-            await db.commit(); return log
-        except Exception as e:
+            await loop.run_in_executor(None, functools.partial(sync_retry,SenderService._smtp_send, msg, sh, sp, su, pw, retry_config=RetryConfig(max_retries=3, base_delay=2.0), circuit_breaker_name="smtp", retryable_exceptions=(smtplib.SMTPServerDisconnected, smtplib.SMTPConnectError, ConnectionError, TimeoutError), breaker_ignore=(smtplib.SMTPRecipientsRefused,)))
+        except smtplib.SMTPRecipientsRefused:
+            # The receiving server rejected this address: a real bounce.
             EMAILS_SENT.labels(status="failed").inc(); EMAILS_BOUNCED.inc()
-            log = EmailLog(lead_id=lead.id, campaign_id=campaign_id, subject=subject, body_html=body_html, body_text=body_text, bounced=True)
-            db.add(log); lead.status = LeadStatus.BOUNCED; await db.commit(); raise e
+            db.add(EmailLog(lead_id=lead.id, campaign_id=campaign_id, subject=subject, body_html=body_html, body_text=body_text, bounced=True))
+            lead.status = LeadStatus.BOUNCED; await db.commit(); raise
+        except Exception:
+            # Our side failed (login, network, breaker open). The lead is fine and can be retried.
+            EMAILS_SENT.labels(status="failed").inc(); raise
+        EMAILS_SENT.labels(status="success").inc()
+        log = EmailLog(lead_id=lead.id, campaign_id=campaign_id, subject=subject, body_html=body_html, body_text=body_text, message_id=msg["Message-ID"], sent_at=datetime.now(timezone.utc))
+        db.add(log)
+        if lead.status != LeadStatus.REPLIED: lead.status = LeadStatus.CONTACTED
+        if mailbox: await MailboxService.increment_sent_count(mailbox.id, db)
+        await db.commit(); return log
 
     @staticmethod
     def _smtp_send(msg, host, port, user, password):
-        with smtplib.SMTP(host, port) as server: server.starttls(); server.login(user, password); server.send_message(msg)
+        with smtplib.SMTP(host, port, timeout=30) as server: server.starttls(); server.login(user, password); server.send_message(msg)
 
     @staticmethod
-    def _inject_tracking(html: str, tracking_id: str) -> str:
+    def _inject_tracking(html_body: str, tracking_id: str) -> str:
         pixel = f"<img src=\"{settings.tracking_domain}/api/track/open/{tracking_id}\" width=\"1\" height=\"1\" style=\"display:none;\" />"
-        def replace_link(match): return f"href=\"{settings.tracking_domain}/api/track/click/{tracking_id}?url={match.group(1)}\""
-        return re.sub(r"href=\"([^\"]+)\"", replace_link, html) + pixel
+        def replace_link(match):
+            target = html.unescape(match.group(1))
+            if not target.lower().startswith(("http://", "https://")): return match.group(0)
+            # The whole target is percent-encoded so its own query string survives the redirect.
+            return f"href=\"{settings.tracking_domain}/api/track/click/{tracking_id}?url={quote(target, safe='')}\""
+        return re.sub(r"href=\"([^\"]+)\"", replace_link, html_body) + pixel
 EOF
 
 cat > backend/app/services/tracking_service.py << 'EOF'
+from urllib.parse import quote
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from app.models.email_log import EmailLog
+from app.services.observability import EMAILS_OPENED, EMAILS_CLICKED
 from datetime import datetime, timezone
 
 class TrackingService:
     @staticmethod
-    async def record_open(tracking_id: str, db: AsyncSession):
-        result = await db.execute(select(EmailLog).where(EmailLog.message_id.like(f"%{tracking_id}%")))
-        log = result.scalar_one_or_none()
-        if log and not log.opened: log.opened = True; log.opened_at = datetime.now(timezone.utc); await db.commit()
+    async def _find(tracking_id: str, db: AsyncSession) -> EmailLog | None:
+        # Exact match only. A partial match would let a short guess hit someone else's email.
+        result = await db.execute(select(EmailLog).where(EmailLog.message_id == f"<{tracking_id}@coldemail.local>"))
+        return result.scalars().first()
 
     @staticmethod
-    async def record_click(tracking_id: str, db: AsyncSession):
-        result = await db.execute(select(EmailLog).where(EmailLog.message_id.like(f"%{tracking_id}%")))
-        log = result.scalar_one_or_none()
-        if log and not log.clicked: log.clicked = True; log.clicked_at = datetime.now(timezone.utc); await db.commit()
+    async def record_open(tracking_id: str, db: AsyncSession):
+        log = await TrackingService._find(tracking_id, db)
+        if log and not log.opened: log.opened = True; log.opened_at = datetime.now(timezone.utc); EMAILS_OPENED.inc(); await db.commit()
+
+    @staticmethod
+    async def record_click(tracking_id: str, url: str, db: AsyncSession) -> bool:
+        """Record the click and say whether it is safe to redirect: the link must be one we sent in that email."""
+        log = await TrackingService._find(tracking_id, db)
+        if not log or not url.lower().startswith(("http://", "https://")): return False
+        if f"?url={quote(url, safe='')}\"" not in (log.body_html or ""): return False
+        if not log.clicked: log.clicked = True; log.clicked_at = datetime.now(timezone.utc); EMAILS_CLICKED.inc(); await db.commit()
+        return True
 EOF
 
 cat > backend/app/services/sequence_service.py << 'EOF'
+import asyncio, logging, random
 from datetime import datetime, timedelta, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
+from app.config import settings
 from app.models.campaign import Campaign
 from app.models.campaign_lead import CampaignLead
-from app.models.lead import Lead
+from app.models.lead import Lead, LeadStatus
 from app.services.email_generator import EmailGenerator
 from app.services.sender_service import SenderService
-import random, time
+
+logger = logging.getLogger("cold_email_agent")
+
+async def pause_between_emails():
+    low = max(0, settings.min_delay_between_emails); high = max(low, settings.max_delay_between_emails)
+    if high > 0: await asyncio.sleep(random.uniform(low, high))
 
 class SequenceService:
     @staticmethod
@@ -784,83 +970,119 @@ class SequenceService:
         now = datetime.now(timezone.utc)
         result = await db.execute(select(CampaignLead).where(CampaignLead.active == True, CampaignLead.next_contact_at <= now))
         due_leads = result.scalars().all()
-        generator = EmailGenerator(); sender = SenderService()
+        generator = EmailGenerator(); sender = SenderService(); sent_any = False
         for cl in due_leads:
             campaign = await db.get(Campaign, cl.campaign_id); lead = await db.get(Lead, cl.lead_id)
             if not campaign or not lead: continue
+            # A follow-up never goes to someone who opted out, bounced or already replied.
+            if not SenderService.can_email(lead) or lead.status == LeadStatus.REPLIED:
+                cl.active = False; await db.commit(); continue
             steps = campaign.sequence_steps
             if not steps or cl.current_step > len(steps): cl.active = False; await db.commit(); continue
             step = steps[cl.current_step - 1]
+            if sent_any: await pause_between_emails()
             email_content = await generator.generate_personalized_email(lead, campaign)
             if step.get("subject_template"): email_content["subject"] = step["subject_template"]
             if step.get("body_template"): email_content["body_text"] = step["body_template"]; email_content["body_html"] = f"<p>{step['body_template']}</p>"
             try:
                 await sender.send_email(lead=lead, campaign_id=campaign.id, subject=email_content["subject"], body_html=email_content["body_html"], body_text=email_content["body_text"], db=db)
+                sent_any = True
                 cl.current_step += 1; cl.last_contacted_at = now
                 if cl.current_step <= len(steps): cl.next_contact_at = now + timedelta(days=steps[cl.current_step - 1].get("delay_days", 3))
                 else: cl.active = False
                 await db.commit()
-            except Exception as e: print(f"Failed sequence email: {e}")
-            time.sleep(random.randint(30, 180))
+            except Exception as e:
+                logger.warning("Sequence email failed: %s", e)
 EOF
 
 cat > backend/app/services/reply_handler.py << 'EOF'
-import imaplib, email, re
+import asyncio, imaplib, email, logging, re
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from app.models.email_log import EmailLog
 from app.models.lead import Lead, LeadStatus
-from app.models.campaign_lead import CampaignLead
 from app.config import settings
+from app.services.compliance_service import ComplianceService
 from app.services.retry_service import sync_retry, RetryConfig
+from app.services.observability import EMAILS_REPLIED
+
+logger = logging.getLogger("cold_email_agent")
+
+CLASSES = ("positive", "negative", "out_of_office", "wrong_person", "neutral")
+# These phrases always mean "stop", whatever a model says about the rest of the reply.
+OPT_OUT = re.compile(r"\b(unsubscribe|remove me|take me off|stop (e-?mailing|contacting|sending|messaging)|do not (contact|e-?mail)|don'?t (contact|e-?mail)|not interested|no longer interested|opt(ing)? out)\b", re.I)
+OUT_OF_OFFICE = re.compile(r"\b(out of (the )?office|on (annual |parental |sick )?leave|on vacation|auto(matic)?[- ]?reply|away until)\b", re.I)
 
 class ReplyHandler:
     @staticmethod
     async def check_replies(db: AsyncSession):
+        user = settings.imap_user or settings.smtp_user; password = settings.imap_password or settings.smtp_password
         try:
-            mail = sync_retry(lambda: imaplib.IMAP4_SSL("imap.gmail.com"), retry_config=RetryConfig(max_retries=2, base_delay=5.0), circuit_breaker_name="imap")
-            mail.login(settings.smtp_user, settings.smtp_password); mail.select("inbox")
+            mail = sync_retry(lambda: imaplib.IMAP4_SSL(settings.imap_host), retry_config=RetryConfig(max_retries=2, base_delay=5.0), circuit_breaker_name="imap")
+            mail.login(user, password); mail.select("inbox")
             status, messages = mail.search(None, "(UNSEEN)")
             if status != "OK": return
             for num in messages[0].split():
-                status, data = mail.fetch(num, "(RFC822)")
-                if status != "OK": continue
-                raw_email = data[0][1]; msg = email.message_from_bytes(raw_email)
-                from_ = msg["From"]; match = re.search(r"<([^>]+)>", from_)
-                sender_email_addr = match.group(1) if match else from_
-                in_reply_to = msg.get("In-Reply-To", ""); references = msg.get("References", "")
-                result = await db.execute(select(EmailLog).where((EmailLog.message_id == in_reply_to) | (EmailLog.message_id == references)))
-                original_log = result.scalar_one_or_none()
-                if original_log:
-                    body = ReplyHandler._get_email_body(msg)
-                    classification = await ReplyHandler._classify_reply(body)
-                    lead = await db.get(Lead, original_log.lead_id)
-                    if lead:
-                        if classification == "positive":
-                            lead.status = LeadStatus.REPLIED
-                            cl_result = await db.execute(select(CampaignLead).where(CampaignLead.lead_id == lead.id, CampaignLead.active == True))
-                            cl = cl_result.scalar_one_or_none()
-                            if cl: cl.active = False
-                        elif classification == "negative": lead.do_not_contact = True; lead.status = LeadStatus.UNSUBSCRIBED
-                        await db.commit()
+                # PEEK leaves the message unread, so mail that is not a reply to us stays untouched.
+                status, data = mail.fetch(num, "(BODY.PEEK[])")
+                if status != "OK" or not data or not isinstance(data[0], tuple): continue
+                msg = email.message_from_bytes(data[0][1])
+                ids = re.findall(r"<[^<>\s]+>", f"{msg.get('In-Reply-To', '')} {msg.get('References', '')}")
+                if not ids: continue
+                result = await db.execute(select(EmailLog).where(EmailLog.message_id.in_(ids)).order_by(EmailLog.sent_at.desc()))
+                original_log = result.scalars().first()
+                if not original_log: continue
+                body = ReplyHandler._get_email_body(msg)
+                classification = await ReplyHandler.classify(body)
+                lead = await db.get(Lead, original_log.lead_id)
+                if not original_log.replied: original_log.replied = True; EMAILS_REPLIED.inc()
+                if lead and classification != "out_of_office":
+                    # Any real reply ends the automatic follow-ups. A person takes over from here.
+                    await ComplianceService.stop_sequences(lead.id, db)
+                    if classification == "negative": lead.do_not_contact = True; lead.status = LeadStatus.UNSUBSCRIBED
+                    elif lead.status != LeadStatus.UNSUBSCRIBED: lead.status = LeadStatus.REPLIED
+                await db.commit()
                 mail.store(num, "+FLAGS", "\\Seen")
             mail.close(); mail.logout()
-        except Exception as e: print(f"Reply check error: {e}")
+        except Exception as e: logger.warning("Reply check error: %s", e)
 
     @staticmethod
-    def _get_email_body(msg):
+    def _get_email_body(msg) -> str:
+        def decode(part):
+            payload = part.get_payload(decode=True)
+            if payload is None: return ""
+            return payload.decode(part.get_content_charset() or "utf-8", errors="replace")
         if msg.is_multipart():
             for part in msg.walk():
-                if part.get_content_type() == "text/plain": return part.get_payload(decode=True).decode()
-        return msg.get_payload(decode=True).decode()
+                if part.get_content_type() == "text/plain": return decode(part)
+            return ""
+        return decode(msg)
+
+    @staticmethod
+    def _heuristic(body: str) -> str | None:
+        # Only look at what the person wrote, not the quoted original below it.
+        own = "\n".join(l for l in body.splitlines() if not l.lstrip().startswith(">"))
+        if OPT_OUT.search(own): return "negative"
+        if OUT_OF_OFFICE.search(own): return "out_of_office"
+        return None
+
+    @staticmethod
+    async def classify(body: str) -> str:
+        hard = ReplyHandler._heuristic(body)
+        if hard: return hard
+        try: label = await ReplyHandler._classify_reply(body)
+        except Exception as e: logger.warning("Reply classification failed, treating as neutral: %s", e); return "neutral"
+        label = re.sub(r"[^a-z_]", "", str(label).strip().lower().replace(" ", "_"))
+        return label if label in CLASSES else "neutral"
 
     @staticmethod
     async def _classify_reply(body: str) -> str:
+        if not settings.anthropic_api_key: return "neutral"
         from anthropic import Anthropic
         client = Anthropic(api_key=settings.anthropic_api_key)
-        prompt = f"Classify this cold email reply: positive, negative, out_of_office, wrong_person, neutral.\nReply: {body}\nReturn only the classification word."
-        response = client.messages.create(model="claude-3-5-sonnet-20241022", max_tokens=10, messages=[{"role":"user","content":prompt}])
-        return response.content[0].text.strip().lower()
+        prompt = f"Classify this reply to a cold email as one of: positive, negative, out_of_office, wrong_person, neutral.\nReply:\n{body[:4000]}\nReturn only the classification word."
+        response = await asyncio.to_thread(client.messages.create, model=settings.anthropic_model, max_tokens=1024, messages=[{"role":"user","content":prompt}])
+        return "".join(b.text for b in response.content if getattr(b, "type", "text") == "text").strip().lower()
 EOF
 
 cat > backend/app/services/mailbox_service.py << 'EOF'
@@ -887,22 +1109,25 @@ EOF
 
 cat > backend/app/services/warmup_service.py << 'EOF'
 import random, asyncio
-from datetime import datetime
+from datetime import datetime, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.mailbox import Mailbox
 from app.services.sender_service import SenderService
+from app.config import settings
 
 class WarmupService:
-    SEED_ADDRESSES = ["warmup1@gmail.com", "warmup2@outlook.com", "warmup3@yahoo.com"]
+    @staticmethod
+    def seed_addresses() -> list[str]:
+        return [a.strip() for a in settings.warmup_seed_addresses.split(",") if a.strip()]
 
     @staticmethod
     async def warmup_mailbox(mailbox: Mailbox, db: AsyncSession):
-        current_day = (datetime.utcnow() - mailbox.created_at).days
+        current_day = (datetime.now(timezone.utc) - mailbox.created_at).days
         max_emails = min(2 + current_day, 50); sent = 0
-        for seed in WarmupService.SEED_ADDRESSES[:max_emails]:
+        for seed in WarmupService.seed_addresses()[:max_emails]:
             subject = f"Re: {random.choice(['Meeting follow-up', 'Quick question', 'Your request'])}"
             body = "Hi,\n\nJust checking in on this. Let me know if you have any questions.\n\nBest"
-            class DummyLead: email = seed; id = None
+            class DummyLead: email = seed; id = None; do_not_contact = False; status = None
             try: await SenderService.send_email(DummyLead(), None, subject, f"<p>{body}</p>", body, db); sent += 1
             except: pass
             await asyncio.sleep(random.randint(60, 300))
@@ -918,7 +1143,8 @@ class SpamPrevention:
     @staticmethod
     def calculate_spam_score(subject: str, body: str) -> dict:
         text = f"{subject} {body}".lower()
-        flagged = [w for w in SpamPrevention.SPAM_WORDS if w in text]
+        # Whole words only, so "profit" does not flag "profitable" and "winner" does not flag "winners".
+        flagged = sorted(w for w in SpamPrevention.SPAM_WORDS if re.search(r"(?<!\w)" + re.escape(w) + r"(?!\w)", text))
         score = len(flagged) * 2
         caps_ratio = sum(1 for c in subject if c.isupper()) / max(len(subject), 1)
         if caps_ratio > 0.5: score += 5; flagged.append("EXCESSIVE_CAPS")
@@ -928,20 +1154,59 @@ class SpamPrevention:
 EOF
 
 cat > backend/app/services/compliance_service.py << 'EOF'
+import html, uuid
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
+from app.models.lead import Lead, LeadStatus
+from app.models.campaign_lead import CampaignLead
+
+class SenderIdentityError(Exception):
+    """Raised when an email would go out without a real sender name and postal address."""
+
+class _Setting:
+    def __init__(self, name): self.name = name
+    def __get__(self, obj, owner): return getattr(settings, self.name)
 
 class ComplianceService:
-    COMPANY_NAME = "Your Company"
-    COMPANY_ADDRESS = "123 Main St, Suite 100, San Francisco, CA 94105"
+    COMPANY_NAME = _Setting("company_name")
+    COMPANY_ADDRESS = _Setting("company_address")
+
+    @staticmethod
+    def identity_configured() -> bool:
+        return bool(settings.company_name.strip() and settings.company_address.strip())
+
+    @staticmethod
+    def require_identity():
+        if not ComplianceService.identity_configured():
+            raise SenderIdentityError("Set COMPANY_NAME and COMPANY_ADDRESS before sending. Every email must name its real sender and postal address.")
+
+    @staticmethod
+    def unsubscribe_url(lead_id: str) -> str:
+        return f"{settings.tracking_domain}/api/compliance/unsubscribe/{lead_id}"
 
     @staticmethod
     def generate_can_spam_footer(lead_id: str) -> str:
-        unsubscribe_url = f"{settings.tracking_domain}/api/compliance/unsubscribe/{lead_id}"
-        return f"<br><br><div style=\"font-size:11px;color:#999;border-top:1px solid #eee;padding-top:10px;\"><p>{ComplianceService.COMPANY_NAME}<br>{ComplianceService.COMPANY_ADDRESS}</p><p>You received this email because you expressed interest or have a prior relationship.<br><a href=\"{unsubscribe_url}\" style=\"color:#999;\">Unsubscribe</a> to stop receiving emails.</p></div>"
+        name = html.escape(settings.company_name.strip()); address = html.escape(settings.company_address.strip())
+        url = ComplianceService.unsubscribe_url(lead_id)
+        return f"<br><br><div style=\"font-size:11px;color:#999;border-top:1px solid #eee;padding-top:10px;\"><p>{name}<br>{address}</p><p>This is a one-to-one business email from {name}.<br><a href=\"{url}\" style=\"color:#999;\">Unsubscribe</a> and you will not be emailed again.</p></div>"
 
     @staticmethod
-    def inject_compliance_footer(html: str, lead_id: str) -> str:
-        return html + ComplianceService.generate_can_spam_footer(lead_id)
+    def inject_compliance_footer(html_body: str, lead_id: str) -> str:
+        return html_body + ComplianceService.generate_can_spam_footer(lead_id)
+
+    @staticmethod
+    async def stop_sequences(lead_id: uuid.UUID, db: AsyncSession):
+        result = await db.execute(select(CampaignLead).where(CampaignLead.lead_id == lead_id, CampaignLead.active == True))
+        for cl in result.scalars().all(): cl.active = False
+
+    @staticmethod
+    async def unsubscribe(lead_id: uuid.UUID, db: AsyncSession) -> bool:
+        lead = await db.get(Lead, lead_id)
+        if not lead: return False
+        lead.do_not_contact = True; lead.status = LeadStatus.UNSUBSCRIBED
+        await ComplianceService.stop_sequences(lead.id, db)
+        await db.commit(); return True
 EOF
 
 cat > backend/app/services/lead_scoring.py << 'EOF'
@@ -960,9 +1225,10 @@ class LeadScoring:
             score += LeadScoring.WEIGHTS["has_title"]; breakdown["has_title"] = LeadScoring.WEIGHTS["has_title"]
             if any(dm in lead.title.lower() for dm in LeadScoring.DECISION_MAKER_TITLES): score += LeadScoring.WEIGHTS["decision_maker_title"]; breakdown["decision_maker_title"] = LeadScoring.WEIGHTS["decision_maker_title"]
         enrichment = lead.enrichment_data or {}
-        company_size = enrichment.get("company_size", 0)
+        company_size = enrichment.get("company_size") or 0
+        if not isinstance(company_size, (int, float)): company_size = 0
         if ideal_company_size[0] <= company_size <= ideal_company_size[1]: score += LeadScoring.WEIGHTS["company_size"]; breakdown["company_size"] = LeadScoring.WEIGHTS["company_size"]
-        industry = enrichment.get("industry", "")
+        industry = str(enrichment.get("industry") or "")
         if target_industries and any(ti.lower() in industry.lower() for ti in target_industries): score += LeadScoring.WEIGHTS["industry_match"]; breakdown["industry_match"] = LeadScoring.WEIGHTS["industry_match"]
         if enrichment.get("tech_stack"): score += LeadScoring.WEIGHTS["tech_stack_match"]; breakdown["tech_stack_match"] = LeadScoring.WEIGHTS["tech_stack_match"]
         if enrichment.get("recent_funding"): score += LeadScoring.WEIGHTS["recent_funding"]; breakdown["recent_funding"] = LeadScoring.WEIGHTS["recent_funding"]
@@ -1026,7 +1292,7 @@ class ABTestingService:
 EOF
 
 cat > backend/app/services/analytics_service.py << 'EOF'
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, and_
 from app.models.lead import Lead
@@ -1046,14 +1312,14 @@ class AnalyticsService:
         return {"total_leads":total_leads,"total_sent":total_sent,"total_opened":total_opened,"total_clicked":total_clicked,"total_replied":total_replied,"total_bounced":total_bounced,"total_meetings":total_meetings,"open_rate":round((total_opened/total_sent*100) if total_sent>0 else 0,1),"click_rate":round((total_clicked/total_sent*100) if total_sent>0 else 0,1),"reply_rate":round((total_replied/total_sent*100) if total_sent>0 else 0,1),"bounce_rate":round((total_bounced/total_sent*100) if total_sent>0 else 0,1)}
 
     @staticmethod
-    async def get_campaign_performance(campaign_id: str, db: AsyncSession) -> dict:
+    async def get_campaign_performance(campaign_id, db: AsyncSession) -> dict:
         total_sent = (await db.execute(select(func.count(EmailLog.id)).where(EmailLog.campaign_id == campaign_id))).scalar()
         total_opened = (await db.execute(select(func.count(EmailLog.id)).where(and_(EmailLog.campaign_id == campaign_id, EmailLog.opened == True)))).scalar()
         total_clicked = (await db.execute(select(func.count(EmailLog.id)).where(and_(EmailLog.campaign_id == campaign_id, EmailLog.clicked == True)))).scalar()
         total_replied = (await db.execute(select(func.count(EmailLog.id)).where(and_(EmailLog.campaign_id == campaign_id, EmailLog.replied == True)))).scalar()
         time_series = []
         for i in range(30):
-            date = datetime.utcnow() - timedelta(days=29-i)
+            date = datetime.now(timezone.utc) - timedelta(days=29-i)
             day_start = date.replace(hour=0,minute=0,second=0); day_end = date.replace(hour=23,minute=59,second=59)
             day_sent = (await db.execute(select(func.count(EmailLog.id)).where(and_(EmailLog.campaign_id == campaign_id, EmailLog.sent_at >= day_start, EmailLog.sent_at <= day_end)))).scalar()
             day_opened = (await db.execute(select(func.count(EmailLog.id)).where(and_(EmailLog.campaign_id == campaign_id, EmailLog.opened == True, EmailLog.opened_at >= day_start, EmailLog.opened_at <= day_end)))).scalar()
@@ -1079,6 +1345,8 @@ from app.models.review_queue import ReviewQueue
 from app.models.lead import Lead
 from app.services.sender_service import SenderService
 
+class ReviewNotFound(Exception): pass
+
 class ReviewQueueService:
     @staticmethod
     async def add_to_review(lead, campaign_id, subject, body_html, body_text, db):
@@ -1088,24 +1356,27 @@ class ReviewQueueService:
     @staticmethod
     async def approve(review_id: uuid.UUID, db: AsyncSession) -> dict:
         review = await db.get(ReviewQueue, review_id)
-        if not review: return {"error":"Not found"}
-        review.status = "approved"; review.reviewed_at = datetime.now(timezone.utc)
+        if not review: raise ReviewNotFound()
+        if review.status in ("approved", "rejected"): raise ValueError(f"Review is already {review.status}")
         lead = await db.get(Lead, review.lead_id)
+        if not lead: raise ReviewNotFound()
         subject = review.edited_subject or review.subject; body_html = review.edited_body or review.body_html
         await SenderService.send_email(lead=lead, campaign_id=review.campaign_id, subject=subject, body_html=body_html, body_text=review.body_text, db=db)
+        # Marked approved only after the send worked, so a failed send can be retried.
+        review.status = "approved"; review.reviewed_at = datetime.now(timezone.utc)
         await db.commit(); return {"status":"sent"}
 
     @staticmethod
     async def reject(review_id: uuid.UUID, notes: str, db: AsyncSession) -> dict:
         review = await db.get(ReviewQueue, review_id)
-        if not review: return {"error":"Not found"}
+        if not review: raise ReviewNotFound()
         review.status = "rejected"; review.reviewer_notes = notes; review.reviewed_at = datetime.now(timezone.utc)
         await db.commit(); return {"status":"rejected"}
 
     @staticmethod
     async def edit_and_approve(review_id: uuid.UUID, edited_subject: str, edited_body: str, db: AsyncSession) -> dict:
         review = await db.get(ReviewQueue, review_id)
-        if not review: return {"error":"Not found"}
+        if not review: raise ReviewNotFound()
         review.edited_subject = edited_subject; review.edited_body = edited_body; review.status = "edited"; review.reviewed_at = datetime.now(timezone.utc)
         await db.commit(); return await ReviewQueueService.approve(review_id, db)
 
@@ -1117,6 +1388,8 @@ EOF
 
 cat > backend/app/services/meeting_service.py << 'EOF'
 import uuid
+from urllib.parse import urlencode
+from app.config import settings
 from datetime import datetime, timedelta, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.meeting import Meeting
@@ -1125,7 +1398,11 @@ from app.models.lead import Lead
 class MeetingService:
     @staticmethod
     async def generate_booking_link(lead: Lead) -> str:
-        return f"https://calendly.com/your-username/15min?name={lead.first_name}+{lead.last_name}&email={lead.email}"
+        """Prefilled link to the calendar in CALENDLY_URL. Empty when that is not set: there is no link to give."""
+        base = settings.calendly_url.strip()
+        if not base: return ""
+        name = " ".join(p for p in (lead.first_name, lead.last_name) if p)
+        return f"{base}{'&' if '?' in base else '?'}{urlencode({'name': name, 'email': lead.email})}"
 
     @staticmethod
     async def suggest_times(lead: Lead) -> list[dict]:
@@ -1207,7 +1484,7 @@ class MultiChannelService:
 EOF
 
 cat > backend/app/services/intent_triggers.py << 'EOF'
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from app.models.lead import Lead, LeadStatus
@@ -1215,7 +1492,7 @@ from app.models.lead import Lead, LeadStatus
 class IntentTriggers:
     @staticmethod
     async def check_job_changes(db: AsyncSession) -> list[dict]:
-        cutoff = datetime.utcnow() - timedelta(days=90)
+        cutoff = datetime.now(timezone.utc) - timedelta(days=90)
         result = await db.execute(select(Lead).where(Lead.status == LeadStatus.CONTACTED, Lead.updated_at < cutoff, Lead.do_not_contact == False).limit(20))
         return [{"lead_id":str(l.id),"trigger_type":"dormant_lead","action":"re_engagement_sequence","email":l.email} for l in result.scalars().all()]
 EOF
@@ -1241,7 +1518,7 @@ class DNSAutomation:
         results = {}
         for name, (rtype, rname) in {"SPF":("TXT","@"),"DMARC":("TXT","_dmarc")}.items():
             try:
-                answers = dns.resolver.resolve(f"{rname}.{domain}", rtype)
+                answers = dns.resolver.resolve(domain if rname == "@" else f"{rname}.{domain}", rtype)
                 results[name] = {"status":"ok","records":[str(a) for a in answers]}
             except Exception as e: results[name] = {"status":"missing","error":str(e)}
         return results
@@ -1269,19 +1546,21 @@ class CRMIntegration:
 EOF
 
 cat > backend/app/services/multi_language.py << 'EOF'
-import httpx
+import httpx, re
 from app.models.lead import Lead
 from app.config import settings
 
 class MultiLanguageService:
-    LANGUAGE_PATTERNS = {"es":["españa","méxico","argentina","hola","gracias"],"fr":["france","paris","bonjour","merci"],"de":["deutschland","gmbh","berlin","danke"],"pt":["brasil","portugal","obrigado","olá"],"it":["italia","milano","grazie","buongiorno"],"nl":["nederland","amsterdam","dank","goedemorgen"],"ja":["日本","東京","株式会社"],"ko":["한국","서울","주식회사"]}
+    # Only signals that say something about the language: legal forms and native-language words.
+    # City and country names are left out on purpose (a "Paris Hilton Hotels" is not a French company).
+    LANGUAGE_PATTERNS = {"es":["s.l.","s.a. de c.v.","hola","gracias","españa","méxico"],"fr":["sarl","sas","bonjour","merci","société"],"de":["gmbh","ag & co","deutschland","danke"],"pt":["ltda","obrigado","olá","brasil"],"it":["s.r.l.","s.p.a.","grazie","buongiorno","italia"],"nl":["b.v.","nederland","goedemorgen"],"ja":["日本","東京","株式会社"],"ko":["한국","서울","주식회사"]}
 
     @staticmethod
     def detect_language(lead: Lead) -> str:
-        text = f"{lead.company} {lead.title} {str(lead.enrichment_data)}".lower()
+        text = " ".join(str(v) for v in (lead.company, lead.title, lead.enrichment_data) if v).lower()
         scores = {}
         for lang, patterns in MultiLanguageService.LANGUAGE_PATTERNS.items():
-            s = sum(1 for p in patterns if p in text)
+            s = sum(1 for p in patterns if (p in text if lang in ("ja", "ko") else re.search(r"(?<!\w)" + re.escape(p) + r"(?!\w)", text)))
             if s > 0: scores[lang] = s
         return max(scores, key=scores.get) if scores else "en"
 
@@ -1371,8 +1650,9 @@ class CaseStudyMatcher:
     @staticmethod
     def find_best_match(lead: Lead) -> dict | None:
         enrichment = lead.enrichment_data or {}
-        lead_industry = enrichment.get("industry","").lower()
-        lead_size = enrichment.get("company_size",0)
+        lead_industry = str(enrichment.get("industry") or "").lower()
+        lead_size = enrichment.get("company_size") or 0
+        if not isinstance(lead_size, (int, float)): lead_size = 0
         best_score, best_match = 0, None
         for cs in CaseStudyMatcher.CASE_STUDIES:
             score = 0
@@ -1384,7 +1664,7 @@ class CaseStudyMatcher:
 EOF
 
 cat > backend/app/services/auth_service.py << 'EOF'
-import uuid, hashlib, secrets
+import uuid, hashlib, logging, secrets
 from datetime import datetime, timedelta, timezone
 import jwt
 from passlib.context import CryptContext
@@ -1394,9 +1674,17 @@ from app.models.user import User, Workspace, ApiKey
 from app.config import settings
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+logger = logging.getLogger("cold_email_agent")
+
+def _jwt_secret() -> str:
+    # No built-in default: a secret that ships in the source code lets anyone forge a login.
+    if len(settings.jwt_secret) >= 32: return settings.jwt_secret
+    if settings.jwt_secret: logger.warning("JWT_SECRET is shorter than 32 characters. Use a long random string.")
+    else: logger.warning("JWT_SECRET is not set. Using a random secret: logins stop working when the server restarts.")
+    return settings.jwt_secret or secrets.token_urlsafe(48)
 
 class AuthService:
-    JWT_SECRET = settings.jwt_secret; JWT_ALGORITHM = "HS256"
+    JWT_SECRET = _jwt_secret(); JWT_ALGORITHM = "HS256"
     ACCESS_TOKEN_EXPIRE = 60 * 24; REFRESH_TOKEN_EXPIRE = 60 * 24 * 30
 
     @staticmethod
@@ -1472,12 +1760,23 @@ class CircuitBreaker:
             else: raise CircuitBreakerOpenError(f"Circuit breaker '{self.name}' is open")
         try:
             result = func(*args, **kwargs)
-            if self.state == "half_open": self.state = "closed"; self.failure_count = 0
+            self.record_success()
             return result
         except Exception as e:
-            self.failure_count += 1; self.last_failure_time = time.time()
-            if self.failure_count >= self.failure_threshold: self.state = "open"
+            self.record_failure()
             raise e
+
+    def before_call(self):
+        if self.state == "open":
+            if time.time() - self.last_failure_time > self.recovery_timeout: self.state = "half_open"
+            else: raise CircuitBreakerOpenError(f"Circuit breaker '{self.name}' is open")
+
+    def record_success(self):
+        self.state = "closed"; self.failure_count = 0
+
+    def record_failure(self):
+        self.failure_count += 1; self.last_failure_time = time.time()
+        if self.failure_count >= self.failure_threshold: self.state = "open"
 
 class CircuitBreakerOpenError(Exception): pass
 
@@ -1493,19 +1792,27 @@ class RetryConfig:
     def __init__(self, max_retries: int = 3, base_delay: float = 1.0, max_delay: float = 60.0, exponential: bool = True):
         self.max_retries = max_retries; self.base_delay = base_delay; self.max_delay = max_delay; self.exponential = exponential
 
-def sync_retry(func: Callable, *args, retry_config: RetryConfig = None, circuit_breaker_name: str = None, retryable_exceptions: tuple = (Exception,), **kwargs) -> Any:
-    config = retry_config or RetryConfig(); last_exception = None
+def sync_retry(func: Callable, *args, retry_config: RetryConfig = None, circuit_breaker_name: str = None, retryable_exceptions: tuple = (Exception,), breaker_ignore: tuple = (), **kwargs) -> Any:
+    # The breaker counts whole calls, not attempts: one email that fails all its retries is one
+    # failure, so a single bad send cannot open the breaker and block every other send.
+    config = retry_config or RetryConfig()
+    breaker = circuit_breakers.get(circuit_breaker_name) if circuit_breaker_name else None
+    if breaker: breaker.before_call()
     for attempt in range(config.max_retries + 1):
         try:
-            if circuit_breaker_name and circuit_breaker_name in circuit_breakers:
-                return circuit_breakers[circuit_breaker_name].call(func, *args, **kwargs)
-            return func(*args, **kwargs)
-        except retryable_exceptions as e:
-            last_exception = e
-            if attempt == config.max_retries: raise
+            result = func(*args, **kwargs)
+            if breaker: breaker.record_success()
+            return result
+        except retryable_exceptions:
+            if attempt == config.max_retries:
+                if breaker: breaker.record_failure()
+                raise
             delay = min(config.base_delay * (2 ** attempt) if config.exponential else config.base_delay, config.max_delay)
             time.sleep(delay + random.uniform(0, delay * 0.3))
-    raise last_exception
+        except Exception as e:
+            # breaker_ignore: errors that say nothing about the service's health (one bad recipient).
+            if breaker and not isinstance(e, breaker_ignore): breaker.record_failure()
+            raise
 EOF
 
 cat > backend/app/services/observability.py << 'EOF'
@@ -1605,10 +1912,10 @@ EOF
 # API ENDPOINTS
 # ============================================================
 cat > backend/app/api/leads.py << 'EOF'
-from fastapi import APIRouter, UploadFile, File, Depends
+from fastapi import APIRouter, UploadFile, File, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
-from app.services.lead_service import LeadService
+from app.services.lead_service import LeadService, LeadImportError
 from app.schemas.lead import LeadResponse
 
 router = APIRouter()
@@ -1616,8 +1923,10 @@ router = APIRouter()
 @router.post("/upload-csv")
 async def upload_csv(file: UploadFile = File(...), db: AsyncSession = Depends(get_db)):
     content = await file.read()
-    leads = await LeadService.import_csv(content, db)
-    return {"message":f"Imported {len(leads)} leads","lead_ids":[str(l.id) for l in leads]}
+    try: result = await LeadService.import_csv(content, db)
+    except LeadImportError as e: raise HTTPException(status_code=400, detail=str(e))
+    leads = result["leads"]
+    return {"message":f"Imported {len(leads)} leads, skipped {result['skipped']} blank or duplicate rows","imported":len(leads),"skipped":result["skipped"],"lead_ids":[str(l.id) for l in leads]}
 
 @router.get("/", response_model=list[LeadResponse])
 async def list_leads(db: AsyncSession = Depends(get_db)):
@@ -1625,13 +1934,14 @@ async def list_leads(db: AsyncSession = Depends(get_db)):
 EOF
 
 cat > backend/app/api/campaigns.py << 'EOF'
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from app.database import get_db
 from app.models.campaign import Campaign
 from app.schemas.campaign import CampaignCreate, CampaignResponse
 from app.tasks.send_emails import send_campaign_emails
+from app.services.compliance_service import ComplianceService
 import uuid
 
 router = APIRouter()
@@ -1648,13 +1958,15 @@ async def list_campaigns(db: AsyncSession = Depends(get_db)):
     return result.scalars().all()
 
 @router.post("/{campaign_id}/send")
-async def trigger_campaign(campaign_id: uuid.UUID):
+async def trigger_campaign(campaign_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
+    if not await db.get(Campaign, campaign_id): raise HTTPException(status_code=404, detail="Campaign not found")
+    if not ComplianceService.identity_configured(): raise HTTPException(status_code=400, detail="Set COMPANY_NAME and COMPANY_ADDRESS before sending")
     task = send_campaign_emails.delay(str(campaign_id))
     return {"task_id":task.id}
 EOF
 
 cat > backend/app/api/tracking.py << 'EOF'
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import RedirectResponse, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
@@ -1670,7 +1982,8 @@ async def track_open(tracking_id: str, db: AsyncSession = Depends(get_db)):
 
 @router.get("/click/{tracking_id}")
 async def track_click(tracking_id: str, url: str, db: AsyncSession = Depends(get_db)):
-    await TrackingService.record_click(tracking_id, db)
+    # Redirect only to a link that was really in that email. Anything else would make this an open redirect.
+    if not await TrackingService.record_click(tracking_id, url, db): raise HTTPException(status_code=404, detail="Unknown link")
     return RedirectResponse(url=url)
 EOF
 
@@ -1712,6 +2025,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.services.analytics_service import AnalyticsService
+import uuid
 
 router = APIRouter()
 
@@ -1719,20 +2033,29 @@ router = APIRouter()
 async def dashboard_stats(db: AsyncSession = Depends(get_db)): return await AnalyticsService.get_dashboard_stats(db)
 
 @router.get("/campaign/{campaign_id}")
-async def campaign_performance(campaign_id: str, db: AsyncSession = Depends(get_db)): return await AnalyticsService.get_campaign_performance(campaign_id, db)
+async def campaign_performance(campaign_id: uuid.UUID, db: AsyncSession = Depends(get_db)): return await AnalyticsService.get_campaign_performance(campaign_id, db)
 
 @router.get("/funnel")
 async def funnel_data(db: AsyncSession = Depends(get_db)): return await AnalyticsService.get_funnel_data(db)
 EOF
 
 cat > backend/app/api/review_queue.py << 'EOF'
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
-from app.services.review_queue_service import ReviewQueueService
+from app.services.review_queue_service import ReviewQueueService, ReviewNotFound
+from app.services.sender_service import SuppressedLeadError
+from app.services.compliance_service import SenderIdentityError
 import uuid
 
 router = APIRouter()
+
+async def _run(coro):
+    try: return await coro
+    except ReviewNotFound: raise HTTPException(status_code=404, detail="Review not found")
+    except (SuppressedLeadError, SenderIdentityError, ValueError) as e: raise HTTPException(status_code=400, detail=str(e))
+    except HTTPException: raise
+    except Exception as e: raise HTTPException(status_code=502, detail=f"Email was not sent: {type(e).__name__}")
 
 @router.get("/pending")
 async def get_pending(db: AsyncSession = Depends(get_db)):
@@ -1740,35 +2063,38 @@ async def get_pending(db: AsyncSession = Depends(get_db)):
     return [{"id":str(r.id),"lead_id":str(r.lead_id),"subject":r.subject,"body_text":r.body_text,"status":r.status} for r in reviews]
 
 @router.post("/{review_id}/approve")
-async def approve_review(review_id: uuid.UUID, db: AsyncSession = Depends(get_db)): return await ReviewQueueService.approve(review_id, db)
+async def approve_review(review_id: uuid.UUID, db: AsyncSession = Depends(get_db)): return await _run(ReviewQueueService.approve(review_id, db))
 
 @router.post("/{review_id}/reject")
-async def reject_review(review_id: uuid.UUID, notes: str = "", db: AsyncSession = Depends(get_db)): return await ReviewQueueService.reject(review_id, notes, db)
+async def reject_review(review_id: uuid.UUID, notes: str = "", db: AsyncSession = Depends(get_db)): return await _run(ReviewQueueService.reject(review_id, notes, db))
 
 @router.post("/{review_id}/edit")
-async def edit_review(review_id: uuid.UUID, edited_subject: str, edited_body: str, db: AsyncSession = Depends(get_db)): return await ReviewQueueService.edit_and_approve(review_id, edited_subject, edited_body, db)
+async def edit_review(review_id: uuid.UUID, edited_subject: str, edited_body: str, db: AsyncSession = Depends(get_db)): return await _run(ReviewQueueService.edit_and_approve(review_id, edited_subject, edited_body, db))
 EOF
 
 cat > backend/app/api/meetings.py << 'EOF'
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.services.meeting_service import MeetingService
 from app.models.lead import Lead
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 
 router = APIRouter()
 
 @router.get("/suggest/{lead_id}")
 async def suggest_times(lead_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
     lead = await db.get(Lead, lead_id)
-    if not lead: return {"error":"Lead not found"}
+    if not lead: raise HTTPException(status_code=404, detail="Lead not found")
     return await MeetingService.suggest_times(lead)
 
 @router.post("/book")
 async def book_meeting(lead_id: uuid.UUID, campaign_id: uuid.UUID | None = None, scheduled_at: str = None, db: AsyncSession = Depends(get_db)):
-    dt = datetime.fromisoformat(scheduled_at) if scheduled_at else datetime.utcnow()
+    if not await db.get(Lead, lead_id): raise HTTPException(status_code=404, detail="Lead not found")
+    try: dt = datetime.fromisoformat(scheduled_at) if scheduled_at else datetime.now(timezone.utc)
+    except ValueError: raise HTTPException(status_code=400, detail="scheduled_at must be an ISO date and time")
+    if dt.tzinfo is None: dt = dt.replace(tzinfo=timezone.utc)
     meeting = await MeetingService.book_meeting(lead_id, campaign_id, dt, db)
     return {"id":str(meeting.id),"status":meeting.status}
 EOF
@@ -1795,43 +2121,53 @@ celery_app.conf.beat_schedule = {
 EOF
 
 cat > backend/app/tasks/send_emails.py << 'EOF'
-import asyncio, random, time
-from celery import shared_task
+import logging
 from app.tasks.celery_app import celery_app
-from app.database import async_session
+from app.database import async_session, run_task
 from app.services.lead_service import LeadService
 from app.services.email_generator import EmailGenerator
 from app.services.sender_service import SenderService
+from app.services.sequence_service import pause_between_emails
 from app.models.campaign import Campaign
 from app.models.campaign_lead import CampaignLead
-from sqlalchemy import select
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import uuid
+
+logger = logging.getLogger("cold_email_agent")
 
 @celery_app.task
 def send_campaign_emails(campaign_id: str):
     async def _run():
         async with async_session() as db:
-            result = await db.execute(select(Campaign).where(Campaign.id == campaign_id))
-            campaign = result.scalar_one_or_none()
-            if not campaign: return
-            leads = await LeadService.get_verified_leads(db, limit=50)
-            generator = EmailGenerator(); sender = SenderService()
-            for lead in leads:
-                email_content = await generator.generate_personalized_email(lead, campaign)
+            try: cid = uuid.UUID(str(campaign_id))
+            except ValueError: logger.warning("send_campaign_emails: bad campaign id"); return {"sent": 0, "failed": 0}
+            campaign = await db.get(Campaign, cid)
+            if not campaign: logger.warning("send_campaign_emails: campaign %s not found", cid); return {"sent": 0, "failed": 0}
+            # Leads this campaign has not emailed yet. There is no per-campaign lead list:
+            # a send goes to every sendable lead, 50 at a time.
+            leads = await LeadService.get_sendable_leads(db, campaign.id, limit=50)
+            steps = campaign.sequence_steps or []
+            generator = EmailGenerator(); sender = SenderService(); sent = failed = 0
+            for i, lead in enumerate(leads):
+                if i: await pause_between_emails()
                 try:
+                    email_content = await generator.generate_personalized_email(lead, campaign)
                     await sender.send_email(lead=lead, campaign_id=campaign.id, subject=email_content["subject"], body_html=email_content["body_html"], body_text=email_content["body_text"], db=db)
-                    cl = CampaignLead(campaign_id=campaign.id, lead_id=lead.id, current_step=1, last_contacted_at=datetime.now(timezone.utc), next_contact_at=datetime.now(timezone.utc))
-                    db.add(cl); await db.commit()
-                except Exception as e: print(f"Failed: {e}")
-                time.sleep(random.randint(30, 180))
-    asyncio.run(_run())
+                    now = datetime.now(timezone.utc)
+                    # The first follow-up waits for its own delay. With no steps there is nothing to follow up.
+                    cl = CampaignLead(campaign_id=campaign.id, lead_id=lead.id, current_step=1, last_contacted_at=now,
+                        next_contact_at=now + timedelta(days=steps[0].get("delay_days", 3)) if steps else None, active=bool(steps))
+                    db.add(cl); await db.commit(); sent += 1
+                except Exception as e: failed += 1; logger.warning("Campaign email failed: %s", e)
+            return {"sent": sent, "failed": failed}
+    return run_task(_run)
 EOF
 
 cat > backend/app/tasks/enrich_leads.py << 'EOF'
 import asyncio
 from celery import shared_task
 from app.tasks.celery_app import celery_app
-from app.database import async_session
+from app.database import async_session, run_task
 from app.models.lead import Lead, LeadStatus
 from app.services.enrichment_service import EnrichmentService
 from sqlalchemy import select
@@ -1845,56 +2181,56 @@ def enrich_new_leads():
             if leads:
                 enricher = EnrichmentService()
                 await enricher.batch_enrich(leads, db)
-    asyncio.run(_run())
+    run_task(_run)
 EOF
 
 cat > backend/app/tasks/process_sequences.py << 'EOF'
 import asyncio
 from celery import shared_task
 from app.tasks.celery_app import celery_app
-from app.database import async_session
+from app.database import async_session, run_task
 from app.services.sequence_service import SequenceService
 
 @celery_app.task
 def process_sequences_task():
     async def _run():
         async with async_session() as db: await SequenceService.process_sequences(db)
-    asyncio.run(_run())
+    run_task(_run)
 EOF
 
 cat > backend/app/tasks/check_replies.py << 'EOF'
 import asyncio
 from celery import shared_task
 from app.tasks.celery_app import celery_app
-from app.database import async_session
+from app.database import async_session, run_task
 from app.services.reply_handler import ReplyHandler
 
 @celery_app.task
 def check_replies_task():
     async def _run():
         async with async_session() as db: await ReplyHandler.check_replies(db)
-    asyncio.run(_run())
+    run_task(_run)
 EOF
 
 cat > backend/app/tasks/reset_counts.py << 'EOF'
 import asyncio
 from celery import shared_task
 from app.tasks.celery_app import celery_app
-from app.database import async_session
+from app.database import async_session, run_task
 from app.services.mailbox_service import MailboxService
 
 @celery_app.task
 def reset_mailbox_counts():
     async def _run():
         async with async_session() as db: await MailboxService.reset_daily_counts(db)
-    asyncio.run(_run())
+    run_task(_run)
 EOF
 
 cat > backend/app/tasks/ab_test_tasks.py << 'EOF'
 import asyncio
 from celery import shared_task
 from app.tasks.celery_app import celery_app
-from app.database import async_session
+from app.database import async_session, run_task
 from app.models.ab_test import ABTest
 from app.services.ab_testing_service import ABTestingService
 from sqlalchemy import select
@@ -1905,14 +2241,14 @@ def check_ab_test_winners():
         async with async_session() as db:
             result = await db.execute(select(ABTest).where(ABTest.status == "running"))
             for test in result.scalars().all(): await ABTestingService.check_winner(test.id, db)
-    asyncio.run(_run())
+    run_task(_run)
 EOF
 
 cat > backend/app/tasks/intent_tasks.py << 'EOF'
 import asyncio
 from celery import shared_task
 from app.tasks.celery_app import celery_app
-from app.database import async_session
+from app.database import async_session, run_task
 from app.services.intent_triggers import IntentTriggers
 
 @celery_app.task
@@ -1921,7 +2257,7 @@ def check_intent_triggers():
         async with async_session() as db:
             job_changes = await IntentTriggers.check_job_changes(db)
             if job_changes: print(f"Found {len(job_changes)} dormant leads to re-engage")
-    asyncio.run(_run())
+    run_task(_run)
 EOF
 
 # ============================================================
@@ -1934,25 +2270,29 @@ from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from app.database import engine, Base, get_db
-from app.api import leads, campaigns, tracking, auth, analytics, review_queue, meetings
+from app.api import leads, campaigns, tracking, auth, analytics, review_queue, meetings, compliance
+from app.config import settings
 from app.services.observability import observability_middleware
+from app.middleware.auth import get_current_workspace
 from prometheus_client import generate_latest
 
 app = FastAPI(title="Cold Email Agent", description="AI-powered cold email automation platform", version="2.0.0")
-app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:3000"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(CORSMiddleware, allow_origins=[o.strip() for o in settings.frontend_origin.split(",") if o.strip()], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 app.middleware("http")(observability_middleware)
 
 @app.on_event("startup")
 async def startup():
     async with engine.begin() as conn: await conn.run_sync(Base.metadata.create_all)
 
-app.include_router(leads.router, prefix="/api/leads", tags=["leads"])
-app.include_router(campaigns.router, prefix="/api/campaigns", tags=["campaigns"])
+app.include_router(leads.router, prefix="/api/leads", tags=["leads"], dependencies=[Depends(get_current_workspace)])
+app.include_router(campaigns.router, prefix="/api/campaigns", tags=["campaigns"], dependencies=[Depends(get_current_workspace)])
 app.include_router(tracking.router, prefix="/api/track", tags=["tracking"])
 app.include_router(auth.router, prefix="/api/auth", tags=["auth"])
-app.include_router(analytics.router, prefix="/api/analytics", tags=["analytics"])
-app.include_router(review_queue.router, prefix="/api/review", tags=["review"])
-app.include_router(meetings.router, prefix="/api/meetings", tags=["meetings"])
+# Public on purpose: the person unsubscribing has no account.
+app.include_router(compliance.router, prefix="/api/compliance", tags=["compliance"])
+app.include_router(analytics.router, prefix="/api/analytics", tags=["analytics"], dependencies=[Depends(get_current_workspace)])
+app.include_router(review_queue.router, prefix="/api/review", tags=["review"], dependencies=[Depends(get_current_workspace)])
+app.include_router(meetings.router, prefix="/api/meetings", tags=["meetings"], dependencies=[Depends(get_current_workspace)])
 
 @app.get("/api/health")
 async def health(db: AsyncSession = Depends(get_db)):
@@ -1961,31 +2301,43 @@ async def health(db: AsyncSession = Depends(get_db)):
     return {"status":"ok" if db_status == "ok" else "degraded","database":db_status,"redis":"ok","version":"2.0.0"}
 
 @app.get("/metrics")
-async def metrics(): return Response(content=generate_latest(), media_type="text/plain")
+async def metrics(_: str = Depends(get_current_workspace)): return Response(content=generate_latest(), media_type="text/plain")
 EOF
 
 # ============================================================
 # TESTS
 # ============================================================
 cat > backend/tests/test_email_flow.py << 'EOF'
+"""HTTP checks that need no database: routes answer, and data routes refuse callers who are not signed in."""
+import uuid
 import pytest
 from httpx import AsyncClient, ASGITransport
 from app.main import app
 
+def client():
+    return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+
 @pytest.mark.asyncio
 async def test_health():
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        response = await client.get("/api/health")
+    async with client() as c:
+        response = await c.get("/api/health")
         assert response.status_code == 200
 
 @pytest.mark.asyncio
-async def test_lead_upload():
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+async def test_lead_upload_requires_login():
+    async with client() as c:
         csv_content = "email,first_name,last_name,company\ntest@example.com,John,Doe,Acme"
-        response = await client.post("/api/leads/upload-csv", files={"file":("leads.csv",csv_content)})
-        assert response.status_code == 200
+        response = await c.post("/api/leads/upload-csv", files={"file":("leads.csv",csv_content)})
+        assert response.status_code == 401
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method,path", [
+    ("GET", "/api/leads/"), ("GET", "/api/campaigns/"), ("POST", f"/api/campaigns/{uuid.uuid4()}/send"),
+    ("GET", "/api/analytics/dashboard"), ("GET", "/api/review/pending"), ("GET", "/metrics"),
+])
+async def test_data_routes_require_login(method, path):
+    async with client() as c:
+        assert (await c.request(method, path)).status_code == 401
 EOF
 
 # ============================================================
@@ -2034,21 +2386,13 @@ EOF
 cat > frontend/app/layout.tsx << 'EOF'
 import type { Metadata } from "next";
 import "./globals.css";
+import AuthShell from "./AuthShell";
 export const metadata: Metadata = { title: "Cold Email Agent", description: "AI-powered cold email automation" };
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="en">
       <body className="bg-gray-50 min-h-screen">
-        <nav className="bg-white shadow-sm border-b">
-          <div className="max-w-7xl mx-auto px-4 py-3 flex gap-6">
-            <a href="/" className="font-bold text-lg">Cold Email Agent</a>
-            <a href="/leads" className="text-gray-600 hover:text-black">Leads</a>
-            <a href="/campaigns" className="text-gray-600 hover:text-black">Campaigns</a>
-            <a href="/analytics" className="text-gray-600 hover:text-black">Analytics</a>
-            <a href="/review" className="text-gray-600 hover:text-black">Review</a>
-          </div>
-        </nav>
-        <main className="max-w-7xl mx-auto px-4 py-8">{children}</main>
+        <AuthShell>{children}</AuthShell>
       </body>
     </html>
   );
@@ -2056,15 +2400,46 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
 EOF
 
 cat > frontend/app/page.tsx << 'EOF'
+"use client";
+import { useEffect, useState } from "react";
+import { getDashboard, errorMessage } from "@/lib/api";
+
+const num = (v: any) => (typeof v === "number" ? v : Number(v) || 0);
+const pct = (rate: any, count: any, total: any) => {
+  if (typeof rate === "number") return `${Math.round(rate * 10) / 10}%`;
+  const t = num(total);
+  return t > 0 ? `${Math.round((num(count) / t) * 1000) / 10}%` : "0%";
+};
+
 export default function Dashboard() {
+  const [stats, setStats] = useState<any>(null);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    getDashboard()
+      .then(r => setStats(r.data))
+      .catch(err => setError(errorMessage(err, "Could not load dashboard")))
+      .finally(() => setLoading(false));
+  }, []);
+
+  const cards = stats ? [
+    { label: "Total Leads", value: num(stats.total_leads) },
+    { label: "Emails Sent", value: num(stats.total_sent) },
+    { label: "Open Rate", value: pct(stats.open_rate, stats.total_opened, stats.total_sent) },
+    { label: "Replies", value: num(stats.total_replied) },
+  ] : [];
+
   return (
     <div>
       <h1 className="text-3xl font-bold mb-6">Dashboard</h1>
+      {loading && <p className="text-gray-500">Loading...</p>}
+      {error && <p className="text-red-600" role="alert">{error}</p>}
       <div className="grid grid-cols-4 gap-4">
-        {["Total Leads","Emails Sent","Open Rate","Replies"].map(label => (
-          <div key={label} className="bg-white p-6 rounded-lg shadow">
-            <p className="text-gray-500 text-sm">{label}</p>
-            <p className="text-3xl font-bold">0</p>
+        {cards.map(c => (
+          <div key={c.label} className="bg-white p-6 rounded-lg shadow">
+            <p className="text-gray-500 text-sm">{c.label}</p>
+            <p className="text-3xl font-bold">{c.value}</p>
           </div>
         ))}
       </div>
@@ -2076,15 +2451,16 @@ EOF
 cat > frontend/app/leads/page.tsx << 'EOF'
 "use client";
 import { useState } from "react";
-import { uploadLeads } from "@/lib/api";
+import { uploadLeads, errorMessage } from "@/lib/api";
 
 export default function LeadsPage() {
   const [uploading, setUploading] = useState(false);
   const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]; if (!file) return;
-    setUploading(true);
-    try { const res = await uploadLeads(file); setMessage(res.data.message); } catch { setMessage("Upload failed"); }
+    setUploading(true); setError(""); setMessage("");
+    try { const res = await uploadLeads(file); setMessage(res.data.message); } catch (err) { setError(errorMessage(err, "Upload failed")); }
     setUploading(false);
   };
   return (
@@ -2094,6 +2470,7 @@ export default function LeadsPage() {
         <label className="block mb-4"><span className="text-gray-700">Upload CSV</span><input type="file" accept=".csv" onChange={handleUpload} className="mt-2 block" /></label>
         {uploading && <p>Uploading...</p>}
         {message && <p className="text-green-600">{message}</p>}
+        {error && <p className="text-red-600" role="alert">{error}</p>}
       </div>
     </div>
   );
@@ -2103,15 +2480,25 @@ EOF
 cat > frontend/app/campaigns/page.tsx << 'EOF'
 "use client";
 import { useState } from "react";
-import { createCampaign, triggerCampaign } from "@/lib/api";
+import { createCampaign, triggerCampaign, errorMessage } from "@/lib/api";
 
 export default function CampaignsPage() {
   const [name, setName] = useState(""); const [subject, setSubject] = useState("");
   const [body, setBody] = useState(""); const [senderName, setSenderName] = useState("");
   const [senderEmail, setSenderEmail] = useState(""); const [campaignId, setCampaignId] = useState("");
+  const [error, setError] = useState(""); const [message, setMessage] = useState("");
   const handleCreate = async () => {
-    const res = await createCampaign({ name, subject_template: subject, body_template: body, sender_name: senderName, sender_email: senderEmail, sequence_steps: [] });
-    setCampaignId(res.data.id);
+    setError(""); setMessage("");
+    try {
+      const res = await createCampaign({ name, subject_template: subject, body_template: body, sender_name: senderName, sender_email: senderEmail, sequence_steps: [] });
+      setCampaignId(res.data.id);
+      setMessage("Campaign created.");
+    } catch (err) { setError(errorMessage(err, "Could not create campaign")); }
+  };
+  const handleSend = async () => {
+    setError(""); setMessage("");
+    try { await triggerCampaign(campaignId); setMessage("Campaign send started."); }
+    catch (err) { setError(errorMessage(err, "Could not send campaign")); }
   };
   return (
     <div>
@@ -2123,7 +2510,9 @@ export default function CampaignsPage() {
         <input placeholder="Sender Name" value={senderName} onChange={e => setSenderName(e.target.value)} className="block w-full border p-2 rounded" />
         <input placeholder="Sender Email" value={senderEmail} onChange={e => setSenderEmail(e.target.value)} className="block w-full border p-2 rounded" />
         <button onClick={handleCreate} className="bg-blue-600 text-white px-4 py-2 rounded">Create Campaign</button>
-        {campaignId && <button onClick={() => triggerCampaign(campaignId)} className="bg-green-600 text-white px-4 py-2 rounded ml-4">Send Now</button>}
+        {campaignId && <button onClick={handleSend} className="bg-green-600 text-white px-4 py-2 rounded ml-4">Send Now</button>}
+        {message && <p className="text-green-600">{message}</p>}
+        {error && <p className="text-red-600" role="alert">{error}</p>}
       </div>
     </div>
   );
@@ -2133,19 +2522,22 @@ EOF
 cat > frontend/app/analytics/page.tsx << 'EOF'
 "use client";
 import { useEffect, useState } from "react";
-import axios from "axios";
+import { getDashboard, getFunnel, errorMessage } from "@/lib/api";
 
 export default function AnalyticsPage() {
   const [stats, setStats] = useState<any>(null);
   const [funnel, setFunnel] = useState<any>(null);
+  const [error, setError] = useState("");
   useEffect(() => {
-    axios.get("http://localhost:8000/api/analytics/dashboard").then(r => setStats(r.data));
-    axios.get("http://localhost:8000/api/analytics/funnel").then(r => setFunnel(r.data));
+    getDashboard().then(r => setStats(r.data)).catch(err => setError(errorMessage(err, "Could not load analytics")));
+    getFunnel().then(r => setFunnel(r.data)).catch(err => setError(errorMessage(err, "Could not load funnel")));
   }, []);
+  if (error && !stats) return <div className="text-red-600" role="alert">{error}</div>;
   if (!stats) return <div>Loading...</div>;
   return (
     <div>
       <h1 className="text-3xl font-bold mb-6">Analytics</h1>
+      {error && <p className="text-red-600 mb-4" role="alert">{error}</p>}
       <div className="grid grid-cols-4 gap-4 mb-8">
         {[{label:"Total Leads",value:stats.total_leads},{label:"Emails Sent",value:stats.total_sent},{label:"Open Rate",value:`${stats.open_rate}%`},{label:"Reply Rate",value:`${stats.reply_rate}%`},{label:"Click Rate",value:`${stats.click_rate}%`},{label:"Bounce Rate",value:`${stats.bounce_rate}%`},{label:"Meetings",value:stats.total_meetings},{label:"Replies",value:stats.total_replied}].map(s => (
           <div key={s.label} className="bg-white p-6 rounded-lg shadow"><p className="text-gray-500 text-sm">{s.label}</p><p className="text-3xl font-bold">{s.value}</p></div>
@@ -2155,8 +2547,8 @@ export default function AnalyticsPage() {
         <div className="bg-white p-6 rounded-lg shadow mb-8">
           <h2 className="text-xl font-bold mb-4">Conversion Funnel</h2>
           <div className="flex items-end gap-8 h-48">
-            {funnel.funnel.map((f: any) => {
-              const maxCount = Math.max(...funnel.funnel.map((x: any) => x.count));
+            {(funnel.funnel || []).map((f: any) => {
+              const maxCount = Math.max(0, ...(funnel.funnel || []).map((x: any) => x.count));
               return (
                 <div key={f.stage} className="flex flex-col items-center flex-1">
                   <p className="font-bold mb-2">{f.count}</p>
@@ -2176,18 +2568,26 @@ EOF
 cat > frontend/app/review/page.tsx << 'EOF'
 "use client";
 import { useEffect, useState } from "react";
-import axios from "axios";
+import { getPendingReviews, approveReview, rejectReview, errorMessage } from "@/lib/api";
 
 export default function ReviewPage() {
   const [reviews, setReviews] = useState<any[]>([]);
-  const fetchReviews = async () => { const res = await axios.get("http://localhost:8000/api/review/pending"); setReviews(res.data); };
+  const [error, setError] = useState("");
+  const fetchReviews = async () => {
+    try { const res = await getPendingReviews(); setReviews(Array.isArray(res.data) ? res.data : []); setError(""); }
+    catch (err) { setError(errorMessage(err, "Could not load review queue")); }
+  };
   useEffect(() => { fetchReviews(); }, []);
-  const approve = async (id: string) => { await axios.post(`http://localhost:8000/api/review/${id}/approve`); fetchReviews(); };
-  const reject = async (id: string) => { await axios.post(`http://localhost:8000/api/review/${id}/reject`); fetchReviews(); };
+  const act = async (fn: () => Promise<unknown>, fallback: string) => {
+    try { await fn(); await fetchReviews(); } catch (err) { setError(errorMessage(err, fallback)); }
+  };
+  const approve = (id: string) => act(() => approveReview(id), "Could not approve email");
+  const reject = (id: string) => act(() => rejectReview(id), "Could not reject email");
   return (
     <div>
       <h1 className="text-3xl font-bold mb-6">Review Queue</h1>
-      {reviews.length === 0 && <p className="text-gray-500">No emails pending review.</p>}
+      {error && <p className="text-red-600 mb-4" role="alert">{error}</p>}
+      {!error && reviews.length === 0 && <p className="text-gray-500">No emails pending review.</p>}
       {reviews.map((r: any) => (
         <div key={r.id} className="bg-white p-6 rounded-lg shadow mb-4">
           <p className="text-sm text-gray-500 mb-2">To: {r.lead_id}</p>
@@ -2205,53 +2605,468 @@ export default function ReviewPage() {
 EOF
 
 cat > frontend/lib/api.ts << 'EOF'
-import axios from 'axios';
-const api = axios.create({ baseURL: 'http://localhost:8000/api' });
+import axios, { AxiosError } from 'axios';
+
+export const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
+const TOKEN_KEY = 'cea_access_token';
+
+export const getToken = (): string | null => {
+  if (typeof window === 'undefined') return null;
+  try { return window.localStorage.getItem(TOKEN_KEY); } catch { return null; }
+};
+export const setToken = (token: string) => {
+  try { window.localStorage.setItem(TOKEN_KEY, token); } catch { /* storage unavailable */ }
+};
+export const clearToken = () => {
+  try { window.localStorage.removeItem(TOKEN_KEY); } catch { /* storage unavailable */ }
+};
+
+const api = axios.create({ baseURL: `${API_URL}/api` });
+
+api.interceptors.request.use((config) => {
+  const token = getToken();
+  if (token) config.headers.set('Authorization', `Bearer ${token}`);
+  return config;
+});
+
+api.interceptors.response.use(
+  (res) => res,
+  (error: AxiosError) => {
+    const url = error.config?.url || '';
+    const isAuthCall = url.startsWith('/auth/login') || url.startsWith('/auth/register');
+    if (error.response?.status === 401 && !isAuthCall && typeof window !== 'undefined') {
+      clearToken();
+      if (window.location.pathname !== '/login') window.location.href = '/login';
+    }
+    return Promise.reject(error);
+  }
+);
+
+/** Turn any thrown error into a readable message, preferring the API `detail`. */
+export const errorMessage = (err: unknown, fallback = 'Something went wrong'): string => {
+  const e = err as AxiosError<any>;
+  const detail = e?.response?.data?.detail;
+  if (typeof detail === 'string') return detail;
+  if (Array.isArray(detail)) {
+    return detail.map((d: any) => d?.msg || JSON.stringify(d)).join('; ');
+  }
+  if (e?.response) return `${fallback} (HTTP ${e.response.status})`;
+  if (e?.request) return `Cannot reach the server at ${API_URL}`;
+  return e?.message || fallback;
+};
+
+export const login = async (email: string, password: string) => {
+  const res = await api.post('/auth/login', { email, password });
+  if (res.data?.access_token) setToken(res.data.access_token);
+  return res.data;
+};
+export const register = async (data: { email: string; password: string; full_name: string; workspace_name: string }) => {
+  const res = await api.post('/auth/register', data);
+  if (res.data?.access_token) setToken(res.data.access_token);
+  return res.data;
+};
+export const logout = () => {
+  clearToken();
+  if (typeof window !== 'undefined') window.location.href = '/login';
+};
+export const getMe = () => api.get('/auth/me');
+
 export const uploadLeads = (file: File) => { const fd = new FormData(); fd.append('file', file); return api.post('/leads/upload-csv', fd); };
 export const createCampaign = (data: any) => api.post('/campaigns/', data);
 export const triggerCampaign = (id: string) => api.post(`/campaigns/${id}/send`);
 export const getLeads = () => api.get('/leads/');
 export const getCampaigns = () => api.get('/campaigns/');
+export const getDashboard = () => api.get('/analytics/dashboard');
+export const getFunnel = () => api.get('/analytics/funnel');
+export const getPendingReviews = () => api.get('/review/pending');
+export const approveReview = (id: string) => api.post(`/review/${id}/approve`);
+export const rejectReview = (id: string, notes = '') => api.post(`/review/${id}/reject`, null, { params: notes ? { notes } : {} });
+
+export default api;
+EOF
+
+cat > backend/app/api/compliance.py << 'EOF'
+import uuid
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import HTMLResponse
+from sqlalchemy.ext.asyncio import AsyncSession
+from app.database import get_db
+from app.models.lead import Lead
+from app.services.compliance_service import ComplianceService
+
+router = APIRouter()
+
+def _page(body: str) -> str:
+    return f"<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Unsubscribe</title></head><body style=\"font-family:sans-serif;max-width:480px;margin:60px auto;padding:0 16px;\">{body}</body></html>"
+
+# The link in the email opens a confirm page. Only the POST changes anything, so mail
+# scanners that pre-open links cannot unsubscribe someone by accident.
+@router.get("/unsubscribe/{lead_id}", response_class=HTMLResponse)
+async def unsubscribe_page(lead_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
+    if not await db.get(Lead, lead_id): raise HTTPException(status_code=404, detail="Unknown unsubscribe link")
+    return _page(f"<h2>Unsubscribe</h2><p>Confirm that you do not want any more emails from us.</p><form method=\"post\" action=\"/api/compliance/unsubscribe/{lead_id}\"><button type=\"submit\" style=\"padding:10px 18px;\">Unsubscribe</button></form>")
+
+# Also the target of the List-Unsubscribe-Post header (one-click unsubscribe, RFC 8058).
+@router.post("/unsubscribe/{lead_id}", response_class=HTMLResponse)
+async def unsubscribe(lead_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
+    if not await ComplianceService.unsubscribe(lead_id, db): raise HTTPException(status_code=404, detail="Unknown unsubscribe link")
+    return _page("<h2>You are unsubscribed</h2><p>You will not receive any more emails from us.</p>")
+EOF
+
+cat > backend/tests/conftest.py << 'EOF'
+"""Test settings. Set before the app is imported, so no test reads a real .env value,
+looks anything up over the network or waits between emails."""
+import os
+
+os.environ.update(
+    JWT_SECRET="test-secret-test-secret-test-secret-1234",
+    ANTHROPIC_API_KEY="",
+    COMPANY_NAME="Test Sender Ltd",
+    COMPANY_ADDRESS="1 Test Street, Testville",
+    CALENDLY_URL="https://calendly.com/test-sender/15min",
+    TRACKING_DOMAIN="http://localhost:8000",
+    VERIFY_MX="false",
+    MIN_DELAY_BETWEEN_EMAILS="0",
+    MAX_DELAY_BETWEEN_EMAILS="0",
+)
+EOF
+
+cat > backend/tests/test_services.py << 'EOF'
+"""Checks that need no database, no SMTP server and no API key."""
+import asyncio, smtplib, uuid
+from types import SimpleNamespace as NS
+from unittest.mock import MagicMock
+from urllib.parse import urlparse, parse_qs
+import pytest
+
+from app.config import settings
+from app.models.lead import LeadStatus
+from app.services.case_study_matcher import CaseStudyMatcher
+from app.services.compliance_service import ComplianceService, SenderIdentityError
+from app.services.email_generator import EmailGenerator
+from app.services.lead_scoring import LeadScoring
+from app.services.meeting_service import MeetingService
+from app.services.multi_language import MultiLanguageService
+from app.services.reply_handler import ReplyHandler
+from app.services.retry_service import CircuitBreaker, RetryConfig, circuit_breakers, sync_retry
+from app.services.sender_service import SenderService, SuppressedLeadError
+from app.services.spam_prevention import SpamPrevention
+from app.services.verification_service import VerificationService
+
+
+def lead(**kw):
+    base = dict(id=uuid.uuid4(), email="asha@example.com", first_name="Asha", last_name="Rao", title="CEO", company="Acme",
+                linkedin_url=None, email_verified=True, enrichment_data={}, do_not_contact=False, status=LeadStatus.VERIFIED)
+    base.update(kw); return NS(**base)
+
+
+# --- who may be emailed
+
+@pytest.mark.parametrize("change", [dict(do_not_contact=True), dict(status=LeadStatus.UNSUBSCRIBED), dict(status=LeadStatus.BOUNCED), dict(status=LeadStatus.INVALID)])
+def test_suppressed_lead_is_never_sent_to(change, monkeypatch):
+    smtp = MagicMock(); monkeypatch.setattr(SenderService, "_smtp_send", smtp)
+    with pytest.raises(SuppressedLeadError):
+        asyncio.run(SenderService.send_email(lead=lead(**change), campaign_id=None, subject="Hi", body_html="<p>x</p>", body_text="x", db=None))
+    assert smtp.call_count == 0
+
+
+def test_send_refused_without_sender_identity(monkeypatch):
+    smtp = MagicMock(); monkeypatch.setattr(SenderService, "_smtp_send", smtp)
+    monkeypatch.setattr(settings, "company_address", "")
+    with pytest.raises(SenderIdentityError):
+        asyncio.run(SenderService.send_email(lead=lead(), campaign_id=None, subject="Hi", body_html="<p>x</p>", body_text="x", db=None))
+    assert smtp.call_count == 0
+
+
+def test_footer_names_sender_and_links_unsubscribe():
+    footer = ComplianceService.generate_can_spam_footer("LEAD-ID")
+    assert "Test Sender Ltd" in footer and "1 Test Street, Testville" in footer
+    assert "http://localhost:8000/api/compliance/unsubscribe/LEAD-ID" in footer
+    assert "prior relationship" not in footer
+
+
+def test_footer_escapes_html_in_sender_name(monkeypatch):
+    monkeypatch.setattr(settings, "company_name", "A <b>& B")
+    assert "A &lt;b&gt;&amp; B" in ComplianceService.generate_can_spam_footer("x")
+
+
+# --- tracking links
+
+def test_tracked_link_keeps_its_query_string():
+    out = SenderService._inject_tracking('<p><a href="https://example.com/x?a=1&amp;b=2">x</a></p>', "TID")
+    href = out.split('href="')[1].split('"')[0]
+    assert parse_qs(urlparse(href).query)["url"] == ["https://example.com/x?a=1&b=2"]
+    assert "/api/track/open/TID" in out
+
+
+def test_mailto_links_are_left_alone():
+    out = SenderService._inject_tracking('<a href="mailto:a@example.com">m</a>', "TID")
+    assert 'href="mailto:a@example.com"' in out
+
+
+# --- retry and circuit breaker
+
+def boom(): raise ConnectionError("down")
+
+def test_one_failed_call_does_not_open_the_breaker(monkeypatch):
+    monkeypatch.setattr("app.services.retry_service.time.sleep", lambda s: None)
+    circuit_breakers["t1"] = CircuitBreaker("t1", failure_threshold=3)
+    with pytest.raises(ConnectionError):
+        sync_retry(boom, retry_config=RetryConfig(max_retries=3), circuit_breaker_name="t1", retryable_exceptions=(ConnectionError,))
+    assert circuit_breakers["t1"].state == "closed" and circuit_breakers["t1"].failure_count == 1
+
+
+def test_repeated_failed_calls_open_the_breaker(monkeypatch):
+    monkeypatch.setattr("app.services.retry_service.time.sleep", lambda s: None)
+    circuit_breakers["t2"] = CircuitBreaker("t2", failure_threshold=3)
+    for _ in range(3):
+        with pytest.raises(ConnectionError):
+            sync_retry(boom, retry_config=RetryConfig(max_retries=0), circuit_breaker_name="t2", retryable_exceptions=(ConnectionError,))
+    assert circuit_breakers["t2"].state == "open"
+
+
+def test_bad_recipient_does_not_count_against_the_breaker():
+    circuit_breakers["t3"] = CircuitBreaker("t3", failure_threshold=1)
+    def refused(): raise smtplib.SMTPRecipientsRefused({})
+    with pytest.raises(smtplib.SMTPRecipientsRefused):
+        sync_retry(refused, circuit_breaker_name="t3", retryable_exceptions=(ConnectionError,), breaker_ignore=(smtplib.SMTPRecipientsRefused,))
+    assert circuit_breakers["t3"].state == "closed"
+
+
+# --- replies
+
+@pytest.mark.parametrize("body", ["Please stop emailing me.", "Unsubscribe", "Not interested, thanks.", "take me off your list"])
+def test_opt_out_phrases_are_negative_without_a_model(body):
+    assert asyncio.run(ReplyHandler.classify(body)) == "negative"
+
+
+def test_quoted_original_does_not_trigger_opt_out():
+    body = "Sounds good, call me Tuesday.\n\n> If this is not useful, reply 'unsubscribe' and I will stop."
+    assert asyncio.run(ReplyHandler.classify(body)) == "neutral"
+
+
+def test_out_of_office_is_recognised():
+    assert asyncio.run(ReplyHandler.classify("I am out of the office until Monday.")) == "out_of_office"
+
+
+# --- email generation
+
+def generate(text):
+    g = EmailGenerator(); g.client = MagicMock()
+    g.client.messages.create.return_value = NS(content=[NS(type="thinking", thinking="..."), NS(type="text", text=text)])
+    camp = NS(subject_template="Hi {{ lead.first_name }}", body_template="Hello {{ lead.first_name }}")
+    return asyncio.run(g.generate_personalized_email(lead(), camp)), g.client.messages.create.call_args.kwargs
+
+
+def test_generator_reads_json_inside_a_code_fence():
+    out, kwargs = generate('```json\n{"subject": "S1", "body_text": "B", "body_html": "<p>B</p>"}\n```')
+    assert out == {"subject": "S1", "body_text": "B", "body_html": "<p>B</p>"}
+    assert kwargs["model"] == settings.anthropic_model and "temperature" not in kwargs
+
+
+def test_generator_falls_back_to_template_on_bad_reply():
+    out, _ = generate("Sorry, I cannot do that.")
+    assert out["subject"] == "Hi Asha" and out["body_text"] == "Hello Asha"
+
+
+def test_generator_uses_template_when_no_api_key():
+    camp = NS(subject_template="Hi {{ lead.first_name }}", body_template="Hello <{{ lead.first_name }}>")
+    out = asyncio.run(EmailGenerator().generate_personalized_email(lead(), camp))
+    assert out["subject"] == "Hi Asha" and out["body_html"] == "<p>Hello &lt;Asha&gt;</p>"
+
+
+# --- smaller services
+
+def test_spam_check_matches_whole_words_only():
+    assert SpamPrevention.calculate_spam_score("Congrats on the award", "A profitable year for the winners.")["flagged_words"] == []
+    assert "guaranteed" in SpamPrevention.calculate_spam_score("Hello", "Results guaranteed.")["flagged_words"]
+
+
+def test_scoring_and_case_study_accept_missing_enrichment_values():
+    l = lead(enrichment_data={"company_size": None, "industry": None})
+    assert LeadScoring.score_lead(l, target_industries=["saas"])["total_score"] > 0
+    assert CaseStudyMatcher.find_best_match(l) is None
+
+
+def test_language_detection_ignores_place_names():
+    assert MultiLanguageService.detect_language(lead(company="Müller GmbH", title="Leiter", enrichment_data=None)) == "de"
+    assert MultiLanguageService.detect_language(lead(company="Paris Hilton Hotels", title="Founder", enrichment_data=None)) == "en"
+
+
+def test_booking_link_uses_configured_calendar(monkeypatch):
+    link = asyncio.run(MeetingService.generate_booking_link(lead()))
+    assert link == "https://calendly.com/test-sender/15min?name=Asha+Rao&email=asha%40example.com"
+    monkeypatch.setattr(settings, "calendly_url", "")
+    assert asyncio.run(MeetingService.generate_booking_link(lead())) == ""
+
+
+def test_verification_rejects_bad_syntax():
+    assert asyncio.run(VerificationService.verify_email("not-an-email"))["valid"] is False
+    assert asyncio.run(VerificationService.verify_email("asha@example.com"))["valid"] is True
+EOF
+
+cat > frontend/app/AuthShell.tsx << 'EOF'
+"use client";
+import { useEffect, useState } from "react";
+import { usePathname, useRouter } from "next/navigation";
+import { getToken, logout } from "@/lib/api";
+
+export default function AuthShell({ children }: { children: React.ReactNode }) {
+  const pathname = usePathname();
+  const router = useRouter();
+  const [ready, setReady] = useState(false);
+  const isLogin = pathname === "/login";
+
+  useEffect(() => {
+    if (isLogin) { setReady(true); return; }
+    if (!getToken()) { router.replace("/login"); return; }
+    setReady(true);
+  }, [isLogin, pathname, router]);
+
+  if (isLogin) return <main className="max-w-7xl mx-auto px-4 py-8">{children}</main>;
+  if (!ready) return <main className="max-w-7xl mx-auto px-4 py-8"><p className="text-gray-500">Loading...</p></main>;
+
+  return (
+    <>
+      <nav className="bg-white shadow-sm border-b">
+        <div className="max-w-7xl mx-auto px-4 py-3 flex gap-6 items-center">
+          <a href="/" className="font-bold text-lg">Cold Email Agent</a>
+          <a href="/leads" className="text-gray-600 hover:text-black">Leads</a>
+          <a href="/campaigns" className="text-gray-600 hover:text-black">Campaigns</a>
+          <a href="/analytics" className="text-gray-600 hover:text-black">Analytics</a>
+          <a href="/review" className="text-gray-600 hover:text-black">Review</a>
+          <button onClick={logout} className="ml-auto text-gray-600 hover:text-black">Sign out</button>
+        </div>
+      </nav>
+      <main className="max-w-7xl mx-auto px-4 py-8">{children}</main>
+    </>
+  );
+}
+EOF
+
+cat > frontend/app/login/page.tsx << 'EOF'
+"use client";
+import { useState } from "react";
+import { useRouter } from "next/navigation";
+import { login, register, errorMessage } from "@/lib/api";
+
+export default function LoginPage() {
+  const router = useRouter();
+  const [mode, setMode] = useState<"signin" | "signup">("signin");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [fullName, setFullName] = useState("");
+  const [workspace, setWorkspace] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(""); setBusy(true);
+    try {
+      if (mode === "signin") await login(email, password);
+      else await register({ email, password, full_name: fullName, workspace_name: workspace });
+      router.replace("/");
+    } catch (err) {
+      setError(errorMessage(err, mode === "signin" ? "Sign in failed" : "Could not create account"));
+    }
+    setBusy(false);
+  };
+
+  return (
+    <div className="max-w-md mx-auto mt-12">
+      <h1 className="text-3xl font-bold mb-6">{mode === "signin" ? "Sign in" : "Create account"}</h1>
+      <form onSubmit={submit} className="bg-white p-6 rounded-lg shadow space-y-4">
+        {mode === "signup" && (
+          <>
+            <input placeholder="Full Name" value={fullName} onChange={e => setFullName(e.target.value)} required className="block w-full border p-2 rounded" />
+            <input placeholder="Workspace Name" value={workspace} onChange={e => setWorkspace(e.target.value)} required className="block w-full border p-2 rounded" />
+          </>
+        )}
+        <input type="email" placeholder="Email" value={email} onChange={e => setEmail(e.target.value)} required className="block w-full border p-2 rounded" />
+        <input type="password" placeholder="Password" value={password} onChange={e => setPassword(e.target.value)} required className="block w-full border p-2 rounded" />
+        {error && <p className="text-red-600" role="alert">{error}</p>}
+        <button type="submit" disabled={busy} className="bg-blue-600 text-white px-4 py-2 rounded disabled:opacity-50">
+          {busy ? "Please wait..." : mode === "signin" ? "Sign in" : "Create account"}
+        </button>
+        <p className="text-sm text-gray-600">
+          {mode === "signin" ? "No account yet? " : "Already have an account? "}
+          <button type="button" onClick={() => { setMode(mode === "signin" ? "signup" : "signin"); setError(""); }} className="text-blue-600 underline">
+            {mode === "signin" ? "Create one" : "Sign in"}
+          </button>
+        </p>
+      </form>
+    </div>
+  );
+}
 EOF
 
 # ============================================================
 # README
 # ============================================================
 cat > README.md << 'EOF'
-# Cold Email Agent v2.0
+# Cold Email Agent
 
-AI-powered cold email automation platform. Upload leads, enrich with LinkedIn data, generate personalized emails with Claude, send with deliverability best practices, and track everything.
+This repo holds two things:
 
-## Features
+1. **A draft-only outreach agent for Claude Code** (`.claude/`, `tools/`, `profile/`, `campaigns/`). It finds people, writes one email per person and saves each as a Gmail draft. You send the drafts. Start it with `/outreach`.
+2. **A self-hosted sending platform** (`backend/`, `frontend/`). It imports leads, writes emails, sends them over your own SMTP mailbox, follows up, reads replies and shows the numbers. The rest of this file is about the platform.
 
-- **Lead Management**: CSV import, email verification, lead scoring
-- **AI Enrichment**: LinkedIn scraping (Playwright + ProxyCurl), company website analysis (Firecrawl)
-- **Email Generation**: Claude 3.5 Sonnet powered personalization
-- **Campaign Engine**: Multi-step sequences, A/B testing, multi-channel
-- **Deliverability**: Multi-mailbox rotation, warmup engine, spam prevention
-- **Analytics**: Real-time dashboard, conversion funnel, campaign performance
-- **Compliance**: CAN-SPAM footer injection, unsubscribe handling
-- **Security**: JWT auth, API keys, workspace multi-tenancy
-- **Observability**: Structured JSON logging, Prometheus metrics, request tracing
-- **Resilience**: Circuit breakers, exponential backoff, retry logic
+## What the platform does
 
-## Quick Start
+- **Leads**: CSV import with duplicate removal, address checks (syntax, and mail servers when `VERIFY_MX=true`), scoring.
+- **Email writing**: Claude writes each email from the campaign template and the lead's details. Without `ANTHROPIC_API_KEY` it sends the template with names filled in.
+- **Campaigns**: multi-step sequences with a delay per step, A/B subject tests, a review queue for approving emails before they go out.
+- **Sending**: SMTP with a pause between emails, retries on connection errors, a circuit breaker, a daily cap per mailbox.
+- **Opt-out**: every email has the sender's name and postal address, an unsubscribe link and one-click `List-Unsubscribe` headers. Leads who unsubscribe, bounce, or reply asking to stop are never emailed again, by any route.
+- **Replies**: reads the inbox over IMAP, matches replies to sent emails, stops the sequence for anyone who answers.
+- **Tracking**: opens and clicks. A click link only redirects to a URL that was in the email that was sent.
+- **Dashboard**: login, leads, campaigns, review queue and analytics.
+- **Access**: every data route needs a login token or an API key. Metrics too.
+
+## What is not finished
+
+Say these out loud before relying on them:
+
+- **Lead targeting**: a campaign send goes to every lead that is verified or enriched and has not had that campaign yet, 50 per run. There is no way yet to pick which leads belong to which campaign.
+- **Warmup**: sends only to inboxes you list in `WARMUP_SEED_ADDRESSES`. It is not scheduled and has not been tested.
+- **LinkedIn enrichment**: off by default (`ENABLE_LINKEDIN_ENRICHMENT=false`). Reading profiles automatically breaks LinkedIn's terms.
+- **Company website enrichment**: guesses the domain from the company name (`Acme Ltd` becomes `acmeltd.com`), so it is often wrong.
+- **Stubs**: OSINT research returns nothing. The LinkedIn step of multi-channel sequences does nothing. CRM sync, DNS setup, DeepL translation and the Hunter email finder are thin wrappers that have not been run against the real services.
+- **Not tested here**: the Docker build, a real call to the Claude API, real SMTP and IMAP servers, and the dashboard against a running API.
+- **No database migrations**: tables are created at start-up. Changing a model on a database that already has data needs a manual change.
+
+## Before you send anything
+
+Cold email is regulated. In `.env`, set `COMPANY_NAME` and `COMPANY_ADDRESS` to your real details; sending is refused until both are set. Set `TRACKING_DOMAIN` to a public address of the API, or unsubscribe links will not work for recipients. You are responsible for following the rules where your recipients live (CAN-SPAM, GDPR/PECR, CASL and others).
+
+## Run it
 
 ```bash
-cp .env.example .env  # Edit with your keys
+cp .env.example .env   # then fill it in
 docker-compose up -d
 ```
 
-- Frontend: http://localhost:3000
-- API Docs: http://localhost:8000/docs
-- Metrics: http://localhost:8000/metrics
+- Dashboard: http://localhost:3000 (create an account on the login page)
+- API docs: http://localhost:8000/docs
+- Metrics: http://localhost:8000/metrics (needs a login)
 
-## Architecture
+## Tests
 
-- **Backend**: FastAPI + Celery + PostgreSQL + Redis
-- **Frontend**: Next.js + Tailwind
-- **AI**: Claude 3.5 Sonnet
-- **Infrastructure**: Docker Compose
+```bash
+cd backend && python -m pytest tests -q     # platform, needs no database
+python -m unittest discover -s tests -v     # draft-only agent tools, from the repo root
+```
+
+## Layout
+
+- `backend/app/api`: HTTP routes. `services`: the logic. `tasks`: Celery jobs. `models`: tables.
+- `frontend/app`: Next.js pages. `frontend/lib/api.ts`: API client.
+- `scripts/setup.sh`: writes every platform file from scratch. Keep it in step with the code.
+
+## Stack
+
+FastAPI, SQLAlchemy, Celery, PostgreSQL, Redis, Next.js, Tailwind, Docker Compose. Emails are written by the Claude model named in `ANTHROPIC_MODEL`.
 EOF
 
 echo ""

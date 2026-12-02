@@ -10,8 +10,9 @@ class CaseStudyMatcher:
     @staticmethod
     def find_best_match(lead: Lead) -> dict | None:
         enrichment = lead.enrichment_data or {}
-        lead_industry = enrichment.get("industry","").lower()
-        lead_size = enrichment.get("company_size",0)
+        lead_industry = str(enrichment.get("industry") or "").lower()
+        lead_size = enrichment.get("company_size") or 0
+        if not isinstance(lead_size, (int, float)): lead_size = 0
         best_score, best_match = 0, None
         for cs in CaseStudyMatcher.CASE_STUDIES:
             score = 0

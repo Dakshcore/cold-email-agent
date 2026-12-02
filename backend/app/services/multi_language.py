@@ -1,16 +1,18 @@
-import httpx
+import httpx, re
 from app.models.lead import Lead
 from app.config import settings
 
 class MultiLanguageService:
-    LANGUAGE_PATTERNS = {"es":["españa","méxico","argentina","hola","gracias"],"fr":["france","paris","bonjour","merci"],"de":["deutschland","gmbh","berlin","danke"],"pt":["brasil","portugal","obrigado","olá"],"it":["italia","milano","grazie","buongiorno"],"nl":["nederland","amsterdam","dank","goedemorgen"],"ja":["日本","東京","株式会社"],"ko":["한국","서울","주식회사"]}
+    # Only signals that say something about the language: legal forms and native-language words.
+    # City and country names are left out on purpose (a "Paris Hilton Hotels" is not a French company).
+    LANGUAGE_PATTERNS = {"es":["s.l.","s.a. de c.v.","hola","gracias","españa","méxico"],"fr":["sarl","sas","bonjour","merci","société"],"de":["gmbh","ag & co","deutschland","danke"],"pt":["ltda","obrigado","olá","brasil"],"it":["s.r.l.","s.p.a.","grazie","buongiorno","italia"],"nl":["b.v.","nederland","goedemorgen"],"ja":["日本","東京","株式会社"],"ko":["한국","서울","주식회사"]}
 
     @staticmethod
     def detect_language(lead: Lead) -> str:
-        text = f"{lead.company} {lead.title} {str(lead.enrichment_data)}".lower()
+        text = " ".join(str(v) for v in (lead.company, lead.title, lead.enrichment_data) if v).lower()
         scores = {}
         for lang, patterns in MultiLanguageService.LANGUAGE_PATTERNS.items():
-            s = sum(1 for p in patterns if p in text)
+            s = sum(1 for p in patterns if (p in text if lang in ("ja", "ko") else re.search(r"(?<!\w)" + re.escape(p) + r"(?!\w)", text)))
             if s > 0: scores[lang] = s
         return max(scores, key=scores.get) if scores else "en"
 

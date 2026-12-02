@@ -4,25 +4,29 @@ from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from app.database import engine, Base, get_db
-from app.api import leads, campaigns, tracking, auth, analytics, review_queue, meetings
+from app.api import leads, campaigns, tracking, auth, analytics, review_queue, meetings, compliance
+from app.config import settings
 from app.services.observability import observability_middleware
+from app.middleware.auth import get_current_workspace
 from prometheus_client import generate_latest
 
 app = FastAPI(title="Cold Email Agent", description="AI-powered cold email automation platform", version="2.0.0")
-app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:3000"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(CORSMiddleware, allow_origins=[o.strip() for o in settings.frontend_origin.split(",") if o.strip()], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 app.middleware("http")(observability_middleware)
 
 @app.on_event("startup")
 async def startup():
     async with engine.begin() as conn: await conn.run_sync(Base.metadata.create_all)
 
-app.include_router(leads.router, prefix="/api/leads", tags=["leads"])
-app.include_router(campaigns.router, prefix="/api/campaigns", tags=["campaigns"])
+app.include_router(leads.router, prefix="/api/leads", tags=["leads"], dependencies=[Depends(get_current_workspace)])
+app.include_router(campaigns.router, prefix="/api/campaigns", tags=["campaigns"], dependencies=[Depends(get_current_workspace)])
 app.include_router(tracking.router, prefix="/api/track", tags=["tracking"])
 app.include_router(auth.router, prefix="/api/auth", tags=["auth"])
-app.include_router(analytics.router, prefix="/api/analytics", tags=["analytics"])
-app.include_router(review_queue.router, prefix="/api/review", tags=["review"])
-app.include_router(meetings.router, prefix="/api/meetings", tags=["meetings"])
+# Public on purpose: the person unsubscribing has no account.
+app.include_router(compliance.router, prefix="/api/compliance", tags=["compliance"])
+app.include_router(analytics.router, prefix="/api/analytics", tags=["analytics"], dependencies=[Depends(get_current_workspace)])
+app.include_router(review_queue.router, prefix="/api/review", tags=["review"], dependencies=[Depends(get_current_workspace)])
+app.include_router(meetings.router, prefix="/api/meetings", tags=["meetings"], dependencies=[Depends(get_current_workspace)])
 
 @app.get("/api/health")
 async def health(db: AsyncSession = Depends(get_db)):
@@ -31,4 +35,4 @@ async def health(db: AsyncSession = Depends(get_db)):
     return {"status":"ok" if db_status == "ok" else "degraded","database":db_status,"redis":"ok","version":"2.0.0"}
 
 @app.get("/metrics")
-async def metrics(): return Response(content=generate_latest(), media_type="text/plain")
+async def metrics(_: str = Depends(get_current_workspace)): return Response(content=generate_latest(), media_type="text/plain")

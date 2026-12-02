@@ -1,6 +1,6 @@
 from pydantic import BaseModel
 from uuid import UUID
-from datetime import datetime
+from datetime import datetime, timezone
 
 class CampaignCreate(BaseModel):
     name: str; subject_template: str; body_template: str
