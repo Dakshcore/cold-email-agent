@@ -5,7 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from app.database import engine, Base, get_db
 from app.api import leads, campaigns, tracking, auth, analytics, review_queue, meetings
-from app.middleware.observability import observability_middleware
+from app.services.observability import observability_middleware
 from prometheus_client import generate_latest
 
 app = FastAPI(title="Cold Email Agent", description="AI-powered cold email automation platform", version="2.0.0")

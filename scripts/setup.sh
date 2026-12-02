@@ -165,7 +165,7 @@ pytest==8.3.3
 pytest-asyncio==0.24.0
 scipy==1.14.1
 passlib[bcrypt]==1.7.4
-python-jose[cryptography]==3.3.0
+PyJWT==2.9.0
 prometheus-client==0.20.0
 python-json-logger==2.0.7
 EOF
@@ -1503,7 +1503,7 @@ def sync_retry(func: Callable, *args, retry_config: RetryConfig = None, circuit_
 EOF
 
 cat > backend/app/services/observability.py << 'EOF'
-import logging, json, time, uuid
+import inspect, logging, json, time, uuid
 from datetime import datetime, timezone
 from contextvars import ContextVar
 from functools import wraps
@@ -1551,7 +1551,7 @@ def track_latency(metric: Histogram):
             start = time.time()
             try: return func(*args, **kwargs)
             finally: metric.observe(time.time() - start)
-        return async_wrapper if hasattr(func,'__await__') else sync_wrapper
+        return async_wrapper if inspect.iscoroutinefunction(func) else sync_wrapper
     return decorator
 
 async def observability_middleware(request: Request, call_next):
@@ -1929,7 +1929,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from app.database import engine, Base, get_db
 from app.api import leads, campaigns, tracking, auth, analytics, review_queue, meetings
-from app.middleware.observability import observability_middleware
+from app.services.observability import observability_middleware
 from prometheus_client import generate_latest
 
 app = FastAPI(title="Cold Email Agent", description="AI-powered cold email automation platform", version="2.0.0")
@@ -1989,7 +1989,7 @@ cat > frontend/Dockerfile << 'EOF'
 FROM node:20-alpine
 WORKDIR /app
 COPY package.json package-lock.json* ./
-RUN npm ci
+RUN npm install
 COPY . .
 RUN npm run build
 CMD ["npm", "run", "dev"]

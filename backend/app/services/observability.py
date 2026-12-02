@@ -1,4 +1,4 @@
-import logging, json, time, uuid
+import inspect, logging, json, time, uuid
 from datetime import datetime, timezone
 from contextvars import ContextVar
 from functools import wraps
@@ -46,7 +46,7 @@ def track_latency(metric: Histogram):
             start = time.time()
             try: return func(*args, **kwargs)
             finally: metric.observe(time.time() - start)
-        return async_wrapper if hasattr(func,'__await__') else sync_wrapper
+        return async_wrapper if inspect.iscoroutinefunction(func) else sync_wrapper
     return decorator
 
 async def observability_middleware(request: Request, call_next):
