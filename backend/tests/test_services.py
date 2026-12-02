@@ -44,6 +44,30 @@ def test_send_refused_without_sender_identity(monkeypatch):
     assert smtp.call_count == 0
 
 
+@pytest.mark.parametrize("domain", ["", "localhost:8000", "http://localhost:8000", "https://localhost", "http://mail.acme-corp.io", "https://api.internal",
+    "https://backend", "https://192.168.1.20", "https://127.0.0.1:8000", "https://example.com", "https://mail.example.org", "ftp://mail.acme-corp.io"])
+def test_send_refused_without_a_public_https_tracking_domain(domain, monkeypatch):
+    smtp = MagicMock(); monkeypatch.setattr(SenderService, "_smtp_send", smtp)
+    monkeypatch.setattr(settings, "allow_insecure_tracking_domain", False); monkeypatch.setattr(settings, "tracking_domain", domain)
+    assert ComplianceService.send_blocker()
+    with pytest.raises(SenderIdentityError):
+        asyncio.run(SenderService.send_email(lead=lead(), campaign_id=None, subject="Hi", body_html="<p>x</p>", body_text="x", db=None))
+    assert smtp.call_count == 0
+
+
+@pytest.mark.parametrize("domain", ["https://mail.acme-corp.io", "https://acme-corp.io:8443/", "https://8.8.8.8"])
+def test_public_https_tracking_domain_is_accepted(domain, monkeypatch):
+    monkeypatch.setattr(settings, "allow_insecure_tracking_domain", False); monkeypatch.setattr(settings, "tracking_domain", domain)
+    assert ComplianceService.send_blocker() is None
+
+
+def test_insecure_tracking_domain_needs_the_local_testing_switch(monkeypatch):
+    monkeypatch.setattr(settings, "tracking_domain", "http://localhost:8000")
+    assert ComplianceService.send_blocker() is None  # the test settings turn the switch on
+    monkeypatch.setattr(settings, "tracking_domain", "localhost:8000")
+    assert ComplianceService.send_blocker()  # still has to be a web address
+
+
 def test_footer_names_sender_and_links_unsubscribe():
     footer = ComplianceService.generate_can_spam_footer("LEAD-ID")
     assert "Test Sender Ltd" in footer and "1 Test Street, Testville" in footer

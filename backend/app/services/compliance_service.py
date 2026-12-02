@@ -1,4 +1,5 @@
-import html, uuid
+import html, ipaddress, uuid
+from urllib.parse import urlparse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
@@ -6,7 +7,12 @@ from app.models.lead import Lead, LeadStatus
 from app.models.campaign_lead import CampaignLead
 
 class SenderIdentityError(Exception):
-    """Raised when an email would go out without a real sender name and postal address."""
+    """Raised when an email would go out without a real sender name and postal address,
+    or with unsubscribe links that the recipient cannot open."""
+
+# Names that only work on your own machine or network, or are reserved for examples.
+_LOCAL_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".test", ".example", ".invalid", ".example.com", ".example.org", ".example.net")
+_PLACEHOLDER_HOSTS = ("example.com", "example.org", "example.net")
 
 class _Setting:
     def __init__(self, name): self.name = name
@@ -21,9 +27,32 @@ class ComplianceService:
         return bool(settings.company_name.strip() and settings.company_address.strip())
 
     @staticmethod
-    def require_identity():
+    def tracking_domain_problem() -> str | None:
+        """Why TRACKING_DOMAIN cannot go into a real email, or None when it can."""
+        url = urlparse(settings.tracking_domain.strip()); host = (url.hostname or "").lower()
+        if url.scheme not in ("http", "https") or not host:
+            return "Set TRACKING_DOMAIN to the public address of this API, for example https://mail.yourcompany.com."
+        if settings.allow_insecure_tracking_domain: return None
+        public = "." in host and host not in _PLACEHOLDER_HOSTS and not host.endswith(_LOCAL_SUFFIXES)
+        try: public = ipaddress.ip_address(host).is_global
+        except ValueError: pass
+        if url.scheme != "https" or not public:
+            return ("TRACKING_DOMAIN must be a public https:// address before sending. The unsubscribe link in every email points at it, "
+                    "and a recipient cannot open a link to localhost or a private network. "
+                    "For local testing only, set ALLOW_INSECURE_TRACKING_DOMAIN=true.")
+        return None
+
+    @staticmethod
+    def send_blocker() -> str | None:
+        """The first reason this install must not send email yet, or None when it may."""
         if not ComplianceService.identity_configured():
-            raise SenderIdentityError("Set COMPANY_NAME and COMPANY_ADDRESS before sending. Every email must name its real sender and postal address.")
+            return "Set COMPANY_NAME and COMPANY_ADDRESS before sending. Every email must name its real sender and postal address."
+        return ComplianceService.tracking_domain_problem()
+
+    @staticmethod
+    def require_identity():
+        problem = ComplianceService.send_blocker()
+        if problem: raise SenderIdentityError(problem)
 
     @staticmethod
     def unsubscribe_url(lead_id: str) -> str:

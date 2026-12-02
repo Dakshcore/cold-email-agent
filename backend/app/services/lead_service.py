@@ -1,4 +1,4 @@
-import csv, io
+import csv, io, uuid
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
 from app.models.lead import Lead, LeadStatus
@@ -11,7 +11,7 @@ class LeadImportError(ValueError):
 
 class LeadService:
     @staticmethod
-    async def import_csv(file_content: bytes, db: AsyncSession) -> dict:
+    async def import_csv(file_content: bytes, workspace_id: uuid.UUID, db: AsyncSession) -> dict:
         try: text = file_content.decode("utf-8-sig")
         except UnicodeDecodeError: raise LeadImportError("File is not UTF-8 text")
         reader = csv.DictReader(io.StringIO(text))
@@ -27,12 +27,12 @@ class LeadService:
             seen.add(address.lower()); rows.append((address, row))
         existing = set()
         if seen:
-            result = await db.execute(select(func.lower(Lead.email)).where(func.lower(Lead.email).in_(seen)))
+            result = await db.execute(select(func.lower(Lead.email)).where(Lead.workspace_id == workspace_id, func.lower(Lead.email).in_(seen)))
             existing = set(result.scalars().all())
         leads = []
         for address, row in rows:
             if address.lower() in existing: skipped += 1; continue
-            lead = Lead(email=address, first_name=cell(row, "first_name"), last_name=cell(row, "last_name"), company=cell(row, "company"),
+            lead = Lead(workspace_id=workspace_id, email=address, first_name=cell(row, "first_name"), last_name=cell(row, "last_name"), company=cell(row, "company"),
                 title=cell(row, "title"), linkedin_url=cell(row, "linkedin_url"))
             db.add(lead); leads.append(lead)
         await db.commit()
@@ -41,19 +41,15 @@ class LeadService:
         return {"leads": leads, "skipped": skipped}
 
     @staticmethod
-    async def get_verified_leads(db: AsyncSession, limit: int = 100) -> list[Lead]:
-        result = await db.execute(select(Lead).where(Lead.status == LeadStatus.VERIFIED, Lead.do_not_contact == False).limit(limit))
-        return result.scalars().all()
-
-    @staticmethod
-    async def get_sendable_leads(db: AsyncSession, campaign_id, limit: int = 50) -> list[Lead]:
-        """Verified or enriched leads that have not opted out and that this campaign has not emailed."""
-        already = select(CampaignLead.lead_id).where(CampaignLead.campaign_id == campaign_id)
-        result = await db.execute(select(Lead).where(Lead.status.in_([LeadStatus.VERIFIED, LeadStatus.ENRICHED]), Lead.do_not_contact == False,
+    async def get_sendable_leads(db: AsyncSession, campaign, limit: int = 50) -> list[Lead]:
+        """Leads of the campaign's own workspace that are verified or enriched, have not opted out
+        and that this campaign has not emailed or claimed."""
+        already = select(CampaignLead.lead_id).where(CampaignLead.campaign_id == campaign.id)
+        result = await db.execute(select(Lead).where(Lead.workspace_id == campaign.workspace_id, Lead.status.in_([LeadStatus.VERIFIED, LeadStatus.ENRICHED]), Lead.do_not_contact == False,
             Lead.id.not_in(already)).order_by(Lead.created_at).limit(limit))
         return result.scalars().all()
 
     @staticmethod
-    async def get_all_leads(db: AsyncSession) -> list[Lead]:
-        result = await db.execute(select(Lead).order_by(Lead.created_at.desc()))
+    async def get_all_leads(workspace_id: uuid.UUID, db: AsyncSession) -> list[Lead]:
+        result = await db.execute(select(Lead).where(Lead.workspace_id == workspace_id).order_by(Lead.created_at.desc()))
         return result.scalars().all()

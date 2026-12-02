@@ -17,7 +17,7 @@ class WarmupService:
         for seed in WarmupService.seed_addresses()[:max_emails]:
             subject = f"Re: {random.choice(['Meeting follow-up', 'Quick question', 'Your request'])}"
             body = "Hi,\n\nJust checking in on this. Let me know if you have any questions.\n\nBest"
-            class DummyLead: email = seed; id = None; do_not_contact = False; status = None
+            class DummyLead: email = seed; id = None; workspace_id = mailbox.workspace_id; do_not_contact = False; status = None
             try: await SenderService.send_email(DummyLead(), None, subject, f"<p>{body}</p>", body, db); sent += 1
             except: pass
             await asyncio.sleep(random.randint(60, 300))

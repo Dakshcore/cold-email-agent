@@ -4,6 +4,7 @@ from email.mime.text import MIMEText
 from email.utils import formatdate
 from urllib.parse import quote
 from datetime import datetime, timezone
+from sqlalchemy import select, func, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.models.email_log import EmailLog
@@ -22,6 +23,12 @@ BLOCKED_STATUSES = (LeadStatus.UNSUBSCRIBED, LeadStatus.BOUNCED, LeadStatus.INVA
 class SuppressedLeadError(Exception):
     """Raised when a send is attempted to a lead who opted out, bounced or has a bad address."""
 
+class DailyCapReached(Exception):
+    """Raised when the sending address has used up today's allowance. Nothing was sent; try again tomorrow."""
+
+class SentNotRecorded(Exception):
+    """The mail server accepted the email but saving the record failed. The email must not be sent again."""
+
 def message_id_for(tracking_id: str) -> str:
     return f"<{tracking_id}@coldemail.local>"
 
@@ -36,6 +43,9 @@ class SenderService:
         # Both checks run before anything touches SMTP and neither marks the lead as bounced.
         if not SenderService.can_email(lead): raise SuppressedLeadError(f"Lead {lead.id} must not be emailed (opted out, bounced or invalid)")
         ComplianceService.require_identity()
+        # Every workspace sends as the same company, so an opt-out or a bounce recorded in one
+        # workspace holds in all of them.
+        if await SenderService._suppressed_anywhere(lead.email, db): raise SuppressedLeadError(f"{lead.email} opted out or bounced in another workspace")
         tracking_id = str(uuid.uuid4())
         spam_check = SpamPrevention.calculate_spam_score(subject, body_text)
         if not spam_check["pass"]: logger.warning("Spam warning for lead %s: score=%s", lead.id, spam_check["score"])
@@ -46,11 +56,16 @@ class SenderService:
         msg = MIMEMultipart("alternative")
         msg["To"] = lead.email; msg["Subject"] = subject; msg["Message-ID"] = message_id_for(tracking_id); msg["Date"] = formatdate(localtime=False)
         msg["List-Unsubscribe"] = f"<{unsubscribe_url}>"; msg["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
-        mailbox = await MailboxService.get_available_mailbox(db)
+        mailbox = await MailboxService.get_available_mailbox(lead.workspace_id, db)
         if mailbox:
-            msg["From"] = mailbox.email; sh, sp = mailbox.smtp_host, mailbox.smtp_port; su, pw = mailbox.smtp_user, mailbox.smtp_password
+            sender = mailbox.email; sh, sp = mailbox.smtp_host, mailbox.smtp_port; su, pw = mailbox.smtp_user, mailbox.smtp_password
+        elif await MailboxService.has_mailboxes(lead.workspace_id, db):
+            # Full mailboxes must not spill over into the default account: that would hide the cap.
+            raise DailyCapReached("Every mailbox of this workspace has reached its daily limit")
         else:
-            msg["From"] = settings.smtp_user; sh, sp = settings.smtp_host, settings.smtp_port; su, pw = settings.smtp_user, settings.smtp_password
+            sender = settings.smtp_user; sh, sp = settings.smtp_host, settings.smtp_port; su, pw = settings.smtp_user, settings.smtp_password
+        msg["From"] = sender
+        await SenderService._hold_daily_slot(sender, mailbox, db)
         msg.attach(MIMEText(body_text, "plain")); msg.attach(MIMEText(body_html, "html"))
         loop = asyncio.get_event_loop()
         try:
@@ -58,17 +73,42 @@ class SenderService:
         except smtplib.SMTPRecipientsRefused:
             # The receiving server rejected this address: a real bounce.
             EMAILS_SENT.labels(status="failed").inc(); EMAILS_BOUNCED.inc()
-            db.add(EmailLog(lead_id=lead.id, campaign_id=campaign_id, subject=subject, body_html=body_html, body_text=body_text, bounced=True))
+            db.add(EmailLog(workspace_id=lead.workspace_id, lead_id=lead.id, campaign_id=campaign_id, subject=subject, body_html=body_html, body_text=body_text, bounced=True))
             lead.status = LeadStatus.BOUNCED; await db.commit(); raise
         except Exception:
             # Our side failed (login, network, breaker open). The lead is fine and can be retried.
             EMAILS_SENT.labels(status="failed").inc(); raise
         EMAILS_SENT.labels(status="success").inc()
-        log = EmailLog(lead_id=lead.id, campaign_id=campaign_id, subject=subject, body_html=body_html, body_text=body_text, message_id=msg["Message-ID"], sent_at=datetime.now(timezone.utc))
-        db.add(log)
-        if lead.status != LeadStatus.REPLIED: lead.status = LeadStatus.CONTACTED
-        if mailbox: await MailboxService.increment_sent_count(mailbox.id, db)
-        await db.commit(); return log
+        try:
+            log = EmailLog(workspace_id=lead.workspace_id, lead_id=lead.id, campaign_id=campaign_id, subject=subject, body_html=body_html, body_text=body_text,
+                sent_from=sender, message_id=msg["Message-ID"], sent_at=datetime.now(timezone.utc))
+            db.add(log)
+            if lead.status != LeadStatus.REPLIED: lead.status = LeadStatus.CONTACTED
+            if mailbox: mailbox.sent_today += 1
+            await db.commit(); return log
+        except Exception as e:
+            raise SentNotRecorded(f"Email to lead {lead.id} was sent but could not be recorded: {type(e).__name__}") from e
+
+    @staticmethod
+    async def _suppressed_anywhere(address: str, db: AsyncSession) -> bool:
+        blocked = (Lead.do_not_contact == True) | Lead.status.in_([LeadStatus.UNSUBSCRIBED, LeadStatus.BOUNCED])
+        return bool((await db.execute(select(func.count(Lead.id)).where(func.lower(Lead.email) == address.strip().lower(), blocked))).scalar())
+
+    @staticmethod
+    async def _hold_daily_slot(sender: str, mailbox, db: AsyncSession):
+        """Refuse the send when this address has used today's allowance.
+        The lock lets one send at a time through per address and lasts until that send is committed,
+        so two campaigns running together cannot both take the last slot of the day."""
+        await db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:address))"), {"address": sender})
+        if mailbox:
+            await db.refresh(mailbox)
+            if mailbox.sent_today >= mailbox.daily_limit: raise DailyCapReached(f"{sender} has reached its daily limit of {mailbox.daily_limit}")
+            return
+        # The default SMTP account has no mailbox row, so its count comes from today's send log (UTC day).
+        day_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        sent = (await db.execute(select(func.count(EmailLog.id)).where(EmailLog.sent_from == sender, EmailLog.sent_at >= day_start))).scalar() or 0
+        if sent >= settings.max_emails_per_mailbox_per_day:
+            raise DailyCapReached(f"{sender} has reached its daily limit of {settings.max_emails_per_mailbox_per_day} (MAX_EMAILS_PER_MAILBOX_PER_DAY)")
 
     @staticmethod
     def _smtp_send(msg, host, port, user, password):

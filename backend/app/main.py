@@ -3,7 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
-from app.database import engine, Base, get_db
+from app.database import get_db
 from app.api import leads, campaigns, tracking, auth, analytics, review_queue, meetings, compliance
 from app.config import settings
 from app.services.observability import observability_middleware
@@ -14,9 +14,7 @@ app = FastAPI(title="Cold Email Agent", description="AI-powered cold email autom
 app.add_middleware(CORSMiddleware, allow_origins=[o.strip() for o in settings.frontend_origin.split(",") if o.strip()], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 app.middleware("http")(observability_middleware)
 
-@app.on_event("startup")
-async def startup():
-    async with engine.begin() as conn: await conn.run_sync(Base.metadata.create_all)
+# Tables are made by `alembic upgrade head` (run by the backend container before it starts), not at start-up.
 
 app.include_router(leads.router, prefix="/api/leads", tags=["leads"], dependencies=[Depends(get_current_workspace)])
 app.include_router(campaigns.router, prefix="/api/campaigns", tags=["campaigns"], dependencies=[Depends(get_current_workspace)])

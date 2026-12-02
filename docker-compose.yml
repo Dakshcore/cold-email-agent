@@ -1,56 +1,65 @@
-version: '3.8'
+# Postgres and Redis are reachable from this machine only (127.0.0.1) and both need a password.
+# Set POSTGRES_PASSWORD and REDIS_PASSWORD in .env; compose refuses to start without them.
+
+x-app-env: &app-env
+  DATABASE_URL: postgresql+asyncpg://user:${POSTGRES_PASSWORD}@db:5432/coldemail
+  REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+  CELERY_BROKER_URL: redis://:${REDIS_PASSWORD}@redis:6379/1
 
 services:
   db:
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: user
-      POSTGRES_PASSWORD: pass
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: coldemail
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U user -d coldemail"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
 
   redis:
     image: redis:7-alpine
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}"]
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
 
+  # Runs the database migrations, then the API (see backend/Dockerfile).
   backend:
     build: ./backend
-    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
-    volumes:
-      - ./backend:/app
     ports:
       - "8000:8000"
     env_file:
       - .env
+    environment: *app-env
     depends_on:
-      - db
-      - redis
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
 
   celery_worker:
     build: ./backend
     command: celery -A app.tasks.celery_app worker --loglevel=info
-    volumes:
-      - ./backend:/app
     env_file:
       - .env
+    environment: *app-env
     depends_on:
-      - db
-      - redis
+      - backend
 
   celery_beat:
     build: ./backend
     command: celery -A app.tasks.celery_app beat --loglevel=info
-    volumes:
-      - ./backend:/app
     env_file:
       - .env
+    environment: *app-env
     depends_on:
-      - db
-      - redis
+      - backend
 
   frontend:
     build: ./frontend

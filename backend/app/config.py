@@ -24,6 +24,11 @@ class Settings(BaseSettings):
     imap_user: str = ""
     imap_password: str = ""
     tracking_domain: str = "http://localhost:8000"
+    # Sending is refused unless TRACKING_DOMAIN is a public https address. Set this to true only
+    # for local development and tests, where mail never leaves your own machine.
+    allow_insecure_tracking_domain: bool = False
+    # The first account can always be created. After that, sign-up is closed unless this is true.
+    allow_registration: bool = False
     frontend_origin: str = "http://localhost:3000"
     # Sender identity shown in every email footer. Sending is refused until both are set.
     company_name: str = ""

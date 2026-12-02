@@ -1,12 +1,14 @@
-import uuid
+import smtplib, uuid
 from datetime import datetime, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, update
 from app.models.review_queue import ReviewQueue
 from app.models.lead import Lead
-from app.services.sender_service import SenderService
+from app.services.sender_service import SenderService, SentNotRecorded
 
 class ReviewNotFound(Exception): pass
+
+OPEN = ("pending", "edited")
 
 class ReviewQueueService:
     @staticmethod
@@ -15,33 +17,57 @@ class ReviewQueueService:
         db.add(review); await db.commit(); return review
 
     @staticmethod
-    async def approve(review_id: uuid.UUID, db: AsyncSession) -> dict:
+    async def _own(review_id: uuid.UUID, workspace_id: uuid.UUID, db: AsyncSession):
+        """The review and its lead, if the lead belongs to the caller's workspace."""
         review = await db.get(ReviewQueue, review_id)
-        if not review: raise ReviewNotFound()
-        if review.status in ("approved", "rejected"): raise ValueError(f"Review is already {review.status}")
-        lead = await db.get(Lead, review.lead_id)
-        if not lead: raise ReviewNotFound()
+        lead = await db.get(Lead, review.lead_id) if review else None
+        if not review or not lead or lead.workspace_id != workspace_id: raise ReviewNotFound()
+        return review, lead
+
+    @staticmethod
+    async def _set(review_id: uuid.UUID, db: AsyncSession, only_if: str | None = None, **values) -> int:
+        stmt = update(ReviewQueue).where(ReviewQueue.id == review_id).values(**values).execution_options(synchronize_session=False)
+        if only_if: stmt = stmt.where(ReviewQueue.status == only_if)
+        changed = (await db.execute(stmt)).rowcount
+        await db.commit(); return changed
+
+    @staticmethod
+    async def approve(review_id: uuid.UUID, workspace_id: uuid.UUID, db: AsyncSession) -> dict:
+        review, lead = await ReviewQueueService._own(review_id, workspace_id, db)
+        await db.refresh(review); previous = review.status
+        if previous not in OPEN: raise ValueError(f"Review is already {previous}")
         subject = review.edited_subject or review.subject; body_html = review.edited_body or review.body_html
-        await SenderService.send_email(lead=lead, campaign_id=review.campaign_id, subject=subject, body_html=body_html, body_text=review.body_text, db=db)
-        # Marked approved only after the send worked, so a failed send can be retried.
-        review.status = "approved"; review.reviewed_at = datetime.now(timezone.utc)
-        await db.commit(); return {"status":"sent"}
+        # Claim the review before sending. Two clicks on Approve cannot both get past this line.
+        # If the server dies mid-send the review stays "sending" and is not sent again.
+        if not await ReviewQueueService._set(review_id, db, only_if=previous, status="sending"): raise ValueError("Review is already being sent")
+        try:
+            await SenderService.send_email(lead=lead, campaign_id=review.campaign_id, subject=subject, body_html=body_html, body_text=review.body_text, db=db)
+        except SentNotRecorded: raise
+        except smtplib.SMTPRecipientsRefused:
+            await ReviewQueueService._set(review_id, db, status="rejected", reviewer_notes="The mail server refused this address", reviewed_at=datetime.now(timezone.utc)); raise
+        except Exception:
+            # Nothing was sent, so the review can be approved again later.
+            await db.rollback(); await ReviewQueueService._set(review_id, db, status=previous); raise
+        await ReviewQueueService._set(review_id, db, status="approved", reviewed_at=datetime.now(timezone.utc))
+        return {"status":"sent"}
 
     @staticmethod
-    async def reject(review_id: uuid.UUID, notes: str, db: AsyncSession) -> dict:
-        review = await db.get(ReviewQueue, review_id)
-        if not review: raise ReviewNotFound()
-        review.status = "rejected"; review.reviewer_notes = notes; review.reviewed_at = datetime.now(timezone.utc)
-        await db.commit(); return {"status":"rejected"}
+    async def reject(review_id: uuid.UUID, workspace_id: uuid.UUID, notes: str, db: AsyncSession) -> dict:
+        review, _ = await ReviewQueueService._own(review_id, workspace_id, db)
+        await db.refresh(review)
+        if review.status not in OPEN: raise ValueError(f"Review is already {review.status}")
+        await ReviewQueueService._set(review_id, db, status="rejected", reviewer_notes=notes, reviewed_at=datetime.now(timezone.utc))
+        return {"status":"rejected"}
 
     @staticmethod
-    async def edit_and_approve(review_id: uuid.UUID, edited_subject: str, edited_body: str, db: AsyncSession) -> dict:
-        review = await db.get(ReviewQueue, review_id)
-        if not review: raise ReviewNotFound()
-        review.edited_subject = edited_subject; review.edited_body = edited_body; review.status = "edited"; review.reviewed_at = datetime.now(timezone.utc)
-        await db.commit(); return await ReviewQueueService.approve(review_id, db)
+    async def edit_and_approve(review_id: uuid.UUID, workspace_id: uuid.UUID, edited_subject: str, edited_body: str, db: AsyncSession) -> dict:
+        review, _ = await ReviewQueueService._own(review_id, workspace_id, db)
+        await db.refresh(review)
+        if review.status not in OPEN: raise ValueError(f"Review is already {review.status}")
+        await ReviewQueueService._set(review_id, db, edited_subject=edited_subject, edited_body=edited_body, status="edited", reviewed_at=datetime.now(timezone.utc))
+        return await ReviewQueueService.approve(review_id, workspace_id, db)
 
     @staticmethod
-    async def get_pending_reviews(db: AsyncSession):
-        result = await db.execute(select(ReviewQueue).where(ReviewQueue.status == "pending").order_by(ReviewQueue.created_at))
+    async def get_pending_reviews(workspace_id: uuid.UUID, db: AsyncSession):
+        result = await db.execute(select(ReviewQueue).join(Lead, Lead.id == ReviewQueue.lead_id).where(Lead.workspace_id == workspace_id, ReviewQueue.status == "pending").order_by(ReviewQueue.created_at))
         return result.scalars().all()

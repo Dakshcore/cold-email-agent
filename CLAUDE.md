@@ -20,7 +20,6 @@ This repo is a Claude Code agent for cold outreach. It finds people, looks up wo
 - `tools/ledger.py`: prospect ledger, suppression list, daily cap.
 - `tools/lint_email.py`: draft checker.
 - `backend/`, `frontend/`: the separate self-hosted sending platform (see `README.md`). The draft-only rules above are for the agent, not for that platform's own code.
-- `scripts/setup.sh`: writes every platform file. After changing a platform file, update its copy in this script.
 
 ## Checks
 

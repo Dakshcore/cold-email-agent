@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from pydantic import BaseModel
 from app.database import get_db
-from app.services.auth_service import AuthService
+from app.services.auth_service import AuthService, RegistrationClosed
 from app.middleware.auth import get_current_user
 import uuid
 
@@ -15,6 +15,7 @@ class ApiKeyRequest(BaseModel): name: str
 @router.post("/register")
 async def register(data: RegisterRequest, db: AsyncSession = Depends(get_db)):
     try: return await AuthService.register(data.email, data.password, data.full_name, data.workspace_name, db)
+    except RegistrationClosed as e: raise HTTPException(status_code=403, detail=str(e))
     except ValueError as e: raise HTTPException(status_code=400, detail=str(e))
 
 @router.post("/login")

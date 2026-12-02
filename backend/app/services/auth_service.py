@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 import jwt
 from passlib.context import CryptContext
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, func
 from app.models.user import User, Workspace, ApiKey
 from app.config import settings
 
@@ -16,6 +16,9 @@ def _jwt_secret() -> str:
     if settings.jwt_secret: logger.warning("JWT_SECRET is shorter than 32 characters. Use a long random string.")
     else: logger.warning("JWT_SECRET is not set. Using a random secret: logins stop working when the server restarts.")
     return settings.jwt_secret or secrets.token_urlsafe(48)
+
+class RegistrationClosed(Exception):
+    """Sign-up is closed: an account already exists and ALLOW_REGISTRATION is not true."""
 
 class AuthService:
     JWT_SECRET = _jwt_secret(); JWT_ALGORITHM = "HS256"
@@ -44,6 +47,10 @@ class AuthService:
 
     @staticmethod
     async def register(email: str, password: str, full_name: str, workspace_name: str, db: AsyncSession) -> dict:
+        # The first account sets the install up. After that an open sign-up page would let
+        # any stranger create a workspace and send mail through this server.
+        if not settings.allow_registration and (await db.execute(select(func.count(User.id)))).scalar():
+            raise RegistrationClosed("Sign-up is closed on this server. Ask its owner, or set ALLOW_REGISTRATION=true.")
         existing = await db.execute(select(User).where(User.email == email))
         if existing.scalar_one_or_none(): raise ValueError("Email already registered")
         workspace = Workspace(name=workspace_name); db.add(workspace); await db.flush()

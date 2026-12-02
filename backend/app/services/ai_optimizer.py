@@ -6,7 +6,7 @@ from app.models.lead import Lead
 class AIOptimizer:
     @staticmethod
     async def get_best_send_time(lead: Lead, db: AsyncSession) -> int:
-        result = await db.execute(select(func.extract("hour", EmailLog.sent_at).label("hour"), func.count(EmailLog.id).label("count")).where(EmailLog.opened == True).group_by(func.extract("hour", EmailLog.sent_at)).order_by(func.count(EmailLog.id).desc()))
+        result = await db.execute(select(func.extract("hour", EmailLog.sent_at).label("hour"), func.count(EmailLog.id).label("count")).where(EmailLog.workspace_id == lead.workspace_id, EmailLog.opened == True).group_by(func.extract("hour", EmailLog.sent_at)).order_by(func.count(EmailLog.id).desc()))
         best_hours = result.all()
         return int(best_hours[0][0]) if best_hours else 10
 

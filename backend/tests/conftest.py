@@ -9,6 +9,7 @@ os.environ.update(
     COMPANY_ADDRESS="1 Test Street, Testville",
     CALENDLY_URL="https://calendly.com/test-sender/15min",
     TRACKING_DOMAIN="http://localhost:8000",
+    ALLOW_INSECURE_TRACKING_DOMAIN="true",
     VERIFY_MX="false",
     MIN_DELAY_BETWEEN_EMAILS="0",
     MAX_DELAY_BETWEEN_EMAILS="0",
