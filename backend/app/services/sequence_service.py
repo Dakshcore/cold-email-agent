@@ -1,7 +1,7 @@
 import asyncio, logging, random, smtplib
 from datetime import datetime, timedelta, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update
+from sqlalchemy import select, update, delete
 from app.config import settings
 from app.models.campaign import Campaign
 from app.models.campaign_lead import CampaignLead
@@ -9,7 +9,8 @@ from app.models.email_log import EmailLog
 from app.models.ab_test import ABTestAssignment
 from app.models.lead import Lead, LeadStatus
 from app.services.email_generator import EmailGenerator
-from app.services.sender_service import SenderService, DailyCapReached, SentNotRecorded
+from app.services.sender_service import SenderService, DailyCapReached, RefusedByLaw, SentNotRecorded, SuppressedLeadError
+from app.services.suppression import SuppressionService
 from app.services.compliance_service import SenderIdentityError
 from app.services.research_service import ResearchService
 from app.services.ab_testing_service import ABTestingService
@@ -66,7 +67,7 @@ class SequenceService:
             campaign = await db.get(Campaign, cl.campaign_id); lead = await db.get(Lead, cl.lead_id)
             if not campaign or not lead or lead.workspace_id != campaign.workspace_id: continue
             # A follow-up never goes to someone who opted out, bounced or already replied.
-            if not SenderService.can_email(lead) or lead.status == LeadStatus.REPLIED:
+            if not SenderService.can_email(lead) or lead.status == LeadStatus.REPLIED or await SuppressionService.blocked(lead.email, lead.workspace_id, db):
                 cl.active = False; await db.commit(); continue
             steps = campaign.sequence_steps or []
             if cl.current_step > len(steps): cl.active = False; await db.commit(); continue
@@ -89,10 +90,13 @@ class SequenceService:
                 # The company has had its emails for the week. Nothing was sent; try when a slot frees up.
                 logger.info("Email to lead %s waits: %s", lead.id, e.reason)
                 await db.execute(row(cl.id).values(next_contact_at=e.retry_at)); await db.commit(); continue
-            except (smtplib.SMTPRecipientsRefused, SentNotRecorded) as e:
-                # Bounced, or sent but not saved: no more follow-ups for this lead.
+            except (smtplib.SMTPRecipientsRefused, SentNotRecorded, SuppressedLeadError) as e:
+                # Bounced, suppressed, refused under the lead's country rules, or sent but not saved: no more
+                # emails for this lead. A first email that was refused gives its claim back, so the campaign can
+                # send it once the lead's country or consent is recorded.
                 logger.warning("Sequence email failed: %s", e)
-                try: await db.execute(row(cl.id).values(active=False)); await db.commit()
+                refused_first = isinstance(e, RefusedByLaw) and step_no == 0
+                try: await db.execute(delete(CampaignLead).where(CampaignLead.id == cl.id) if refused_first else row(cl.id).values(active=False)); await db.commit()
                 except Exception: await db.rollback(); break
                 continue
             except Exception as e:

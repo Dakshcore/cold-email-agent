@@ -28,6 +28,7 @@ export default function AuthShell({ children }: { children: React.ReactNode }) {
           <a href="/analytics" className="text-gray-600 hover:text-black">Analytics</a>
           <a href="/review" className="text-gray-600 hover:text-black">Review</a>
           <a href="/deliverability" className="text-gray-600 hover:text-black">Deliverability</a>
+          <a href="/compliance" className="text-gray-600 hover:text-black">Compliance</a>
           <button onClick={logout} className="ml-auto text-gray-600 hover:text-black">Sign out</button>
         </div>
       </nav>

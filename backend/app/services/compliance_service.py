@@ -59,14 +59,17 @@ class ComplianceService:
         return f"{settings.tracking_domain}/api/compliance/unsubscribe/{lead_id}"
 
     @staticmethod
-    def generate_can_spam_footer(lead_id: str) -> str:
+    def generate_can_spam_footer(lead_id: str, reasons: list[str] | tuple = ()) -> str:
+        """reasons: sentences (already HTML-escaped) that say why this person got the email, in the wording
+        their country's rules need. See jurisdiction.footer_lines."""
         name = html.escape(settings.company_name.strip()); address = html.escape(settings.company_address.strip())
         url = ComplianceService.unsubscribe_url(lead_id)
-        return f"<br><br><div style=\"font-size:11px;color:#999;border-top:1px solid #eee;padding-top:10px;\"><p>{name}<br>{address}</p><p>This is a one-to-one business email from {name}.<br><a href=\"{url}\" style=\"color:#999;\">Unsubscribe</a> and you will not be emailed again.</p></div>"
+        why = "".join(f"{line}<br>" for line in reasons)
+        return f"<br><br><div style=\"font-size:11px;color:#999;border-top:1px solid #eee;padding-top:10px;\"><p>{name}<br>{address}</p><p>{why}This is a one-to-one business email from {name}.<br><a href=\"{url}\" style=\"color:#999;\">Unsubscribe</a> and you will not be emailed again.</p></div>"
 
     @staticmethod
-    def inject_compliance_footer(html_body: str, lead_id: str) -> str:
-        return html_body + ComplianceService.generate_can_spam_footer(lead_id)
+    def inject_compliance_footer(html_body: str, lead_id: str, reasons: list[str] | tuple = ()) -> str:
+        return html_body + ComplianceService.generate_can_spam_footer(lead_id, reasons)
 
     @staticmethod
     async def stop_sequences(lead_id: uuid.UUID, db: AsyncSession):
@@ -74,9 +77,22 @@ class ComplianceService:
         for cl in result.scalars().all(): cl.active = False
 
     @staticmethod
+    async def opt_out(lead, db: AsyncSession, how: str):
+        """Stop all mail to this lead's address in every workspace, and record when and how they asked.
+        how: unsubscribe (the link) or reply (they wrote back asking to stop). The caller commits."""
+        from app.services.audit import AuditService
+        from app.services.suppression import SuppressionService
+        first = not lead.do_not_contact or lead.status != LeadStatus.UNSUBSCRIBED
+        lead.do_not_contact = True; lead.status = LeadStatus.UNSUBSCRIBED
+        await ComplianceService.stop_sequences(lead.id, db)
+        # A second click on the same link changes nothing and is not recorded again.
+        if first:
+            await AuditService.record(db, lead.workspace_id, "opted_out", lead=lead, how=how)
+            await SuppressionService.add(db, lead.workspace_id, lead.email, how, applies_to_all=True, lead=lead)
+
+    @staticmethod
     async def unsubscribe(lead_id: uuid.UUID, db: AsyncSession) -> bool:
         lead = await db.get(Lead, lead_id)
         if not lead: return False
-        lead.do_not_contact = True; lead.status = LeadStatus.UNSUBSCRIBED
-        await ComplianceService.stop_sequences(lead.id, db)
+        await ComplianceService.opt_out(lead, db, "unsubscribe")
         await db.commit(); return True

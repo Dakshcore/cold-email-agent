@@ -14,6 +14,9 @@ from app.services.spam_prevention import SpamPrevention
 from app.services.compliance_service import ComplianceService
 from app.services.bounce import SOFT, classify_smtp, apply_bounce
 from app.services.pacing import PacingService
+from app.services import jurisdiction
+from app.services.audit import AuditService
+from app.services.suppression import SuppressionService
 from app.services.retry_service import sync_retry, RetryConfig
 from app.services.observability import track_latency, SMTP_SEND_DURATION, EMAILS_SENT, EMAILS_BOUNCED
 
@@ -24,6 +27,10 @@ BLOCKED_STATUSES = (LeadStatus.UNSUBSCRIBED, LeadStatus.BOUNCED, LeadStatus.INVA
 
 class SuppressedLeadError(Exception):
     """Raised when a send is attempted to a lead who opted out, bounced or has a bad address."""
+
+class RefusedByLaw(SuppressedLeadError):
+    """The rules of the lead's country do not allow this email yet (no consent, unknown country, not a
+    corporate subscriber...). The verdict is saved on the lead; fixing the lead's details lets it be sent later."""
 
 class DailyCapReached(Exception):
     """Raised when the sending address has used up today's allowance. Nothing was sent; try again tomorrow."""
@@ -46,26 +53,39 @@ class SenderService:
     @staticmethod
     @track_latency(SMTP_SEND_DURATION)
     async def send_email(lead: Lead, campaign_id: uuid.UUID | None, subject: str, body_html: str, body_text: str, db: AsyncSession,
-                         paced: bool = False, in_reply_to: str | None = None, prefer_sender: str | None = None, log_fields: dict | None = None):
+                         paced: bool = False, in_reply_to: str | None = None, prefer_sender: str | None = None, log_fields: dict | None = None,
+                         first_contact: bool = True):
         """paced: an automatic campaign email, held to the per-company weekly limit (raises NotNow).
         in_reply_to: the Message-ID this email answers, so it lands in the same thread.
         prefer_sender: send from this mailbox when it has room, so a thread keeps one sender.
-        log_fields: extra EmailLog columns (evidence, claim check, step type)."""
+        log_fields: extra EmailLog columns (evidence, claim check, step type).
+        first_contact: False for an answer to a lead who wrote to us. Their country's rules for unsolicited
+        email do not apply to it; the suppression list still does."""
         # Both checks run before anything touches SMTP and neither marks the lead as bounced.
         if not SenderService.can_email(lead): raise SuppressedLeadError(f"Lead {lead.id} must not be emailed (opted out, bounced or invalid)")
         ComplianceService.require_identity()
         # Every workspace sends as the same company, so an opt-out or a bounce recorded in one
         # workspace holds in all of them.
         if await SenderService._suppressed_anywhere(lead.email, db): raise SuppressedLeadError(f"{lead.email} opted out or bounced in another workspace")
+        entry = await SuppressionService.blocked(lead.email, lead.workspace_id, db)
+        if entry: raise SuppressedLeadError(f"{lead.email} is on the suppression list ({entry.kind} {entry.value}, {entry.reason})")
+        verdict = jurisdiction.apply(lead) if first_contact else jurisdiction.decide(lead)
+        if first_contact and not verdict.allowed:
+            await AuditService.record(db, lead.workspace_id, "send_refused", lead=lead, campaign_id=campaign_id, country=verdict.country,
+                                      country_from=verdict.country_from, reason=verdict.reason)
+            await db.commit(); raise RefusedByLaw(verdict.reason)
+        why = jurisdiction.footer_lines(lead, verdict, settings.company_name.strip()) if first_contact else []
         if paced: await PacingService.hold_company_slot(lead, db)
         extra = {k: v for k, v in (log_fields or {}).items() if k in ("evidence_id", "evidence_url", "claim_check", "step_type")}
+        extra.update(jurisdiction=verdict.country, legal_basis=verdict.basis if first_contact else "reply")
         tracking_id = str(uuid.uuid4())
         spam_check = SpamPrevention.calculate_spam_score(subject, body_text)
         if not spam_check["pass"]: logger.warning("Spam warning for lead %s: score=%s", lead.id, spam_check["score"])
         body_html = SenderService._inject_tracking(body_html, tracking_id)
-        body_html = ComplianceService.inject_compliance_footer(body_html, str(lead.id))
+        body_html = ComplianceService.inject_compliance_footer(body_html, str(lead.id), why)
         unsubscribe_url = ComplianceService.unsubscribe_url(str(lead.id))
-        body_text = f"{body_text}\n\n--\n{settings.company_name.strip()}\n{settings.company_address.strip()}\nUnsubscribe: {unsubscribe_url}"
+        reasons = "".join(f"{html.unescape(line)}\n" for line in why)
+        body_text = f"{body_text}\n\n--\n{reasons}{settings.company_name.strip()}\n{settings.company_address.strip()}\nUnsubscribe: {unsubscribe_url}"
         msg = MIMEMultipart("alternative")
         msg["To"] = lead.email; msg["Subject"] = subject; msg["Message-ID"] = message_id_for(tracking_id); msg["Date"] = formatdate(localtime=False)
         msg["List-Unsubscribe"] = f"<{unsubscribe_url}>"; msg["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
@@ -105,6 +125,9 @@ class SenderService:
             db.add(log)
             if lead.status != LeadStatus.REPLIED: lead.status = LeadStatus.CONTACTED
             if mailbox: mailbox.sent_today += 1
+            # Recorded in the same transaction as the send log, so the record has exactly the emails that went out.
+            await AuditService.record(db, lead.workspace_id, "email_sent", lead=lead, message_id=log.message_id, subject=subject, sent_from=sender,
+                campaign_id=campaign_id, country=verdict.country, basis=extra["legal_basis"], step=extra.get("step_type"), evidence_url=extra.get("evidence_url"))
             await db.commit(); return log
         except Exception as e:
             raise SentNotRecorded(f"Email to lead {lead.id} was sent but could not be recorded: {type(e).__name__}") from e

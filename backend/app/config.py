@@ -9,8 +9,6 @@ class Settings(BaseSettings):
     openai_api_key: str = ""
     anthropic_api_key: str = ""
     anthropic_model: str = "claude-sonnet-5-5"
-    firecrawl_api_key: str = ""
-    proxycurl_api_key: str = ""
     hunter_api_key: str = ""
     deepl_api_key: str = ""
     cloudflare_api_token: str = ""
@@ -36,8 +34,12 @@ class Settings(BaseSettings):
     calendly_url: str = ""
     # Look up the mail servers of a lead's domain when verifying an address.
     verify_mx: bool = True
-    # Reads the LinkedIn profile of leads that have a linkedin_url. Set to false to turn it off.
-    enable_linkedin_enrichment: bool = True
+    # Country rules (app/services/jurisdiction.py). A lead whose country cannot be worked out from the import,
+    # their email domain or their timezone gets this one (two letters, e.g. US). Empty: such leads are refused.
+    default_country: str = ""
+    # A country with no rule set: "refuse" (default) unless consent is recorded, or "opt_out" to send with an
+    # unsubscribe link only. Use opt_out only after checking the law of the countries concerned.
+    unlisted_country_rule: str = "refuse"
     # Comma-separated inboxes you own. Warmup sends only to these, and to nobody when empty.
     warmup_seed_addresses: str = ""
     # Warmup ramp: emails on day one, daily growth, and the most warmup emails a mailbox sends per day.

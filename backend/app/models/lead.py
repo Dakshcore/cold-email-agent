@@ -27,6 +27,22 @@ class Lead(Base):
     website: Mapped[str | None] = mapped_column(String(500))
     # IANA name such as Europe/London. Emails reach the lead inside the campaign's hours in this zone.
     timezone: Mapped[str | None] = mapped_column(String(64))
+    # Where this lead came from: the import file and row, or "api".
+    source: Mapped[str | None] = mapped_column(String(500))
+    # ISO 3166 country whose rules apply to emailing this person, e.g. GB. Given at import or worked out from the
+    # address and timezone. country_from says how: import, email domain, timezone or default.
+    country: Mapped[str | None] = mapped_column(String(2))
+    country_from: Mapped[str | None] = mapped_column(String(20))
+    # corporate (a company, LLP or public body) or individual (sole trader, partnership, a person). UK rules differ.
+    subscriber_type: Mapped[str | None] = mapped_column(String(20))
+    # Where this address is published (a team page, a directory), which some countries require for emailing without consent.
+    address_source: Mapped[str | None] = mapped_column(String(1000))
+    # Recorded consent to be emailed: when, and where it was given.
+    consent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    consent_source: Mapped[str | None] = mapped_column(String(1000))
+    # The rule set's verdict, saved so campaigns can skip refused leads. Checked again at every send.
+    legal_basis: Mapped[str | None] = mapped_column(String(40))
+    send_block: Mapped[str | None] = mapped_column(String(500))
     status: Mapped[LeadStatus] = mapped_column(SAEnum(LeadStatus), default=LeadStatus.NEW)
     email_verified: Mapped[bool] = mapped_column(Boolean, default=False)
     verification_score: Mapped[float | None] = mapped_column(Float)

@@ -5,7 +5,6 @@ Sources, all free and read without logging in anywhere:
 - the company website (the lead's `website`, or the domain of their work address): what the company says
   it does, and which well-known tools the page loads;
 - the site's RSS or Atom feed: recent posts and news, with their dates;
-- the person's headline from enrichment, when a profile API supplied it;
 - facts the user typed in or imported, with the source they gave.
 Funding rounds, job postings and paid news feeds are not read: they need paid data providers."""
 import asyncio, ipaddress, logging, re, socket, uuid
@@ -21,6 +20,7 @@ from app.config import settings
 from app.models.lead import Lead
 from app.models.research import Evidence
 from app.services.dns_automation import FREE_MAIL
+from app.services.audit import AuditService
 
 logger = logging.getLogger("cold_email_agent")
 
@@ -128,9 +128,6 @@ class ResearchService:
     async def collect(lead: Lead, client: httpx.AsyncClient, now: datetime) -> list[dict]:
         """Facts found for one lead, not yet saved."""
         found = []
-        data = lead.enrichment_data or {}
-        if data.get("linkedin_headline") and not data.get("linkedin_error") and lead.linkedin_url:
-            found.append({"kind": "profile", "text": f"Headline: {ResearchService._clean(data['linkedin_headline'])[:300]}", "source_url": lead.linkedin_url})
         site = ResearchService.site_for(lead)
         page = await ResearchService.fetch(client, site) if site else None
         if not page: return found
@@ -160,6 +157,7 @@ class ResearchService:
             if (f["kind"], f["text"], f["source_url"]) in have: continue
             row = Evidence(workspace_id=lead.workspace_id, lead_id=lead.id, kind=f["kind"], text=f["text"], source_url=f["source_url"][:1000], published_at=f.get("published_at"), found_at=now)
             db.add(row); rows.append(row); have.add((f["kind"], f["text"], f["source_url"]))
+            await AuditService.record(db, lead.workspace_id, "evidence_found", lead=lead, fact=f["kind"], text=f["text"], source_url=row.source_url, published_at=f.get("published_at"))
         # Marks the lead as looked up, found or not, so the first email does not wait on a second attempt.
         lead.enrichment_data = {**(lead.enrichment_data or {}), "researched_at": now.isoformat()}
         await db.commit(); return rows
@@ -171,7 +169,9 @@ class ResearchService:
     @staticmethod
     async def add_manual(lead: Lead, text: str, source: str, db: AsyncSession) -> Evidence:
         row = Evidence(workspace_id=lead.workspace_id, lead_id=lead.id, kind="manual", text=text.strip()[:1000], source_url=(source or "").strip()[:1000])
-        db.add(row); await db.commit(); return row
+        db.add(row)
+        await AuditService.record(db, lead.workspace_id, "evidence_added", lead=lead, text=row.text, source_url=row.source_url, by="user")
+        await db.commit(); return row
 
     @staticmethod
     async def evidence_for(lead_id: uuid.UUID, db: AsyncSession) -> list[Evidence]:

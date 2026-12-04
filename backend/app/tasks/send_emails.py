@@ -6,7 +6,7 @@ from app.tasks.celery_app import celery_app
 from app.database import async_session, run_task
 from app.services.lead_service import LeadService
 from app.services.email_generator import EmailGenerator
-from app.services.sender_service import SenderService, DailyCapReached, SentNotRecorded, SuppressedLeadError
+from app.services.sender_service import SenderService, DailyCapReached, RefusedByLaw, SentNotRecorded, SuppressedLeadError
 from app.services.compliance_service import SenderIdentityError
 from app.services.sequence_service import pause_between_emails, send_step
 from app.services.pacing import PacingService, NotNow
@@ -36,7 +36,7 @@ async def _send(cid, lock, db):
     # lead list: a send goes to every sendable lead, 50 at a time.
     leads = await LeadService.get_sendable_leads(db, campaign, limit=50)
     steps = campaign.sequence_steps or []
-    generator = EmailGenerator(); sent = failed = scheduled = 0; attempted = False
+    generator = EmailGenerator(); sent = failed = scheduled = refused = 0; attempted = False
     def row(claim_id): return update(CampaignLead).where(CampaignLead.id == claim_id).execution_options(synchronize_session=False)
     for lead in leads:
         if not still_held(lock): logger.warning("send_campaign_emails: lost the lock on campaign %s, stopping", cid); break
@@ -59,6 +59,13 @@ async def _send(cid, lock, db):
             # The lead's company has had its emails for the week. Same as above: wait, then send.
             logger.info("First email to lead %s waits: %s", lead.id, e.reason)
             await db.execute(row(claim_id).values(current_step=0, active=True, next_contact_at=e.retry_at)); await db.commit(); scheduled += 1; continue
+        except RefusedByLaw as e:
+            # Nothing was sent and the verdict is saved on the lead, so later runs skip it. Give the claim
+            # back: once the lead's country or consent is recorded, a later run can send to it.
+            refused += 1; logger.info("Campaign email to lead %s refused: %s", lead.id, e)
+            try: await db.execute(delete(CampaignLead).where(CampaignLead.id == claim_id)); await db.commit()
+            except Exception: await db.rollback(); break
+            continue
         except (smtplib.SMTPRecipientsRefused, SentNotRecorded, SuppressedLeadError) as e:
             # Hard bounce, opted out, or sent but not saved. The claim stays so this lead is not tried again.
             failed += 1; logger.warning("Campaign email failed: %s", e); continue
@@ -77,4 +84,4 @@ async def _send(cid, lock, db):
         await db.execute(row(claim_id).values(last_contacted_at=now,
             next_contact_at=now + timedelta(days=steps[0].get("delay_days", 3)) if steps else None, active=bool(steps)))
         await db.commit(); sent += 1
-    return {"sent": sent, "failed": failed, "scheduled": scheduled}
+    return {"sent": sent, "failed": failed, "scheduled": scheduled, "refused": refused}

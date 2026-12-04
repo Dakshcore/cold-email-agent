@@ -46,7 +46,8 @@ class ReviewQueueService:
             # An edited body is HTML typed by the user; the plain-text part follows it.
             body_text = review.body_text if not review.edited_body else re.sub(r"<[^>]+>", "", review.edited_body)
             await SenderService.send_email(lead=lead, campaign_id=review.campaign_id, subject=subject, body_html=body_html, body_text=body_text, db=db,
-                in_reply_to=review.in_reply_to, prefer_sender=prefer, log_fields={"step_type": "reply" if review.kind != "email" else None})
+                in_reply_to=review.in_reply_to, prefer_sender=prefer, log_fields={"step_type": "reply" if review.kind != "email" else None},
+                first_contact=review.kind == "email")
         except SentNotRecorded: raise
         except smtplib.SMTPRecipientsRefused:
             await ReviewQueueService._set(review_id, db, status="rejected", reviewer_notes="The mail server refused this address", reviewed_at=datetime.now(timezone.utc)); raise

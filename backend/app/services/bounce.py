@@ -67,9 +67,16 @@ async def apply_bounce(lead, kind: str, db) -> bool:
     """Record a bounce against the lead. A hard bounce suppresses the address at once, a soft
     one only on the third. Returns True when the lead is now suppressed. The caller commits."""
     from app.services.compliance_service import ComplianceService
+    from app.services.audit import AuditService
+    from app.services.suppression import SuppressionService
     if kind == SOFT:
         lead.soft_bounces = (getattr(lead, "soft_bounces", 0) or 0) + 1
+        await AuditService.record(db, lead.workspace_id, "bounced", lead=lead, bounce=kind, soft_bounces=lead.soft_bounces)
         if lead.soft_bounces < SOFT_BOUNCE_LIMIT: return False
+    else:
+        await AuditService.record(db, lead.workspace_id, "bounced", lead=lead, bounce=kind)
     await ComplianceService.stop_sequences(lead.id, db)
     if lead.status != LeadStatus.UNSUBSCRIBED: lead.status = LeadStatus.BOUNCED
+    # The address is dead for every workspace, and stays suppressed even if the lead is deleted.
+    await SuppressionService.add(db, lead.workspace_id, lead.email, "bounce", applies_to_all=True, lead=lead)
     return True

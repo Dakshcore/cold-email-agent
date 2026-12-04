@@ -96,7 +96,7 @@ class ReplyHandler:
             if lead and classification != "out_of_office":
                 # Any real reply ends the automatic follow-ups. A person takes over from here.
                 await ComplianceService.stop_sequences(lead.id, db)
-                if classification == "negative": lead.do_not_contact = True; lead.status = LeadStatus.UNSUBSCRIBED
+                if classification == "negative": await ComplianceService.opt_out(lead, db, "reply")
                 elif lead.status != LeadStatus.UNSUBSCRIBED: lead.status = LeadStatus.REPLIED
             await db.commit()
             mail.store(num, "+FLAGS", "\\Seen")

@@ -9,3 +9,4 @@ from app.models.review_queue import ReviewQueue
 from app.models.meeting import Meeting
 from app.models.deliverability import SendingDomain, WarmupEmail, DmarcReport
 from app.models.research import Evidence
+from app.models.compliance import Suppression, AuditEvent

@@ -35,3 +35,6 @@ class EmailLog(Base):
     step_type: Mapped[str | None] = mapped_column(String(20))
     # How the lead's answer was read: positive, negative, out_of_office, wrong_person or neutral.
     reply_class: Mapped[str | None] = mapped_column(String(20))
+    # The country whose rules applied and the basis the email was sent on (see app/services/jurisdiction.py).
+    jurisdiction: Mapped[str | None] = mapped_column(String(2))
+    legal_basis: Mapped[str | None] = mapped_column(String(40))

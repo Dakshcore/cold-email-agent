@@ -68,10 +68,15 @@ def test_a_plain_bounce_message_without_a_standard_report_is_still_read():
 def stopped(monkeypatch):
     calls = []
     async def stop(lead_id, db): calls.append(lead_id)
-    monkeypatch.setattr(ComplianceService, "stop_sequences", stop); return calls
+    monkeypatch.setattr(ComplianceService, "stop_sequences", stop)
+    async def nothing(*a, **k): return None
+    from app.services.audit import AuditService
+    from app.services.suppression import SuppressionService
+    monkeypatch.setattr(AuditService, "record", nothing); monkeypatch.setattr(SuppressionService, "add", nothing)
+    return calls
 
 def test_three_soft_bounces_suppress_a_lead_and_not_before(stopped):
-    lead = NS(id=uuid.uuid4(), soft_bounces=0, status=LeadStatus.CONTACTED)
+    lead = NS(id=uuid.uuid4(), workspace_id=uuid.uuid4(), email='x@acme.io', soft_bounces=0, status=LeadStatus.CONTACTED)
     assert asyncio.run(apply_bounce(lead, SOFT, None)) is False
     assert asyncio.run(apply_bounce(lead, SOFT, None)) is False
     assert (lead.soft_bounces, lead.status, stopped) == (2, LeadStatus.CONTACTED, [])
@@ -79,10 +84,10 @@ def test_three_soft_bounces_suppress_a_lead_and_not_before(stopped):
     assert (lead.soft_bounces, lead.status, stopped) == (bounce.SOFT_BOUNCE_LIMIT, LeadStatus.BOUNCED, [lead.id])
 
 def test_one_hard_bounce_suppresses_at_once_and_keeps_an_opt_out(stopped):
-    lead = NS(id=uuid.uuid4(), soft_bounces=0, status=LeadStatus.CONTACTED)
+    lead = NS(id=uuid.uuid4(), workspace_id=uuid.uuid4(), email='x@acme.io', soft_bounces=0, status=LeadStatus.CONTACTED)
     assert asyncio.run(apply_bounce(lead, HARD, None)) is True
     assert (lead.status, lead.soft_bounces, stopped) == (LeadStatus.BOUNCED, 0, [lead.id])
-    gone = NS(id=uuid.uuid4(), soft_bounces=0, status=LeadStatus.UNSUBSCRIBED)
+    gone = NS(id=uuid.uuid4(), workspace_id=uuid.uuid4(), email='y@acme.io', soft_bounces=0, status=LeadStatus.UNSUBSCRIBED)
     asyncio.run(apply_bounce(gone, HARD, None)); assert gone.status == LeadStatus.UNSUBSCRIBED
 
 

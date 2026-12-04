@@ -95,4 +95,23 @@ export const deleteDomain = (id: string) => api.delete(`/domains/${id}`);
 export const getDmarcSummary = () => api.get('/domains/dmarc/summary');
 export const uploadDmarc = (file: File) => { const fd = new FormData(); fd.append('file', file); return api.post('/domains/dmarc/upload', fd); };
 
+export const getSuppressions = () => api.get('/suppressions/');
+export const addSuppression = (value: string, note = '') => api.post('/suppressions/', { value, note: note || null });
+export const removeSuppression = (id: string) => api.delete(`/suppressions/${id}`);
+export const checkSuppression = (address: string) => api.get('/suppressions/check', { params: { address } });
+export const getAuditEvents = (email = '', limit = 200) => api.get('/audit/', { params: email ? { email, limit } : { limit } });
+export const verifyAudit = () => api.get('/audit/verify');
+export const getCountryRules = () => api.get('/leads/rules');
+export const recheckCompliance = () => api.post('/leads/recheck-compliance');
+export const updateLeadCompliance = (id: string, data: any) => api.patch(`/leads/${id}/compliance`, data);
+/** Fetch the export with the sign-in token and hand it to the browser as a download. */
+export const downloadAudit = async (format: 'csv' | 'pdf', email = '') => {
+  const res = await api.get('/audit/export', { params: email ? { format, email } : { format }, responseType: 'blob' });
+  const name = /filename="([^"]+)"/.exec(res.headers['content-disposition'] || '')?.[1] || `audit.${format}`;
+  const url = URL.createObjectURL(res.data as Blob);
+  const a = document.createElement('a'); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+  URL.revokeObjectURL(url);
+  return res.headers['x-chain-ok'] === 'true';
+};
+
 export default api;
