@@ -14,6 +14,11 @@ class ReviewQueue(Base):
     body_html: Mapped[str] = mapped_column(Text)
     body_text: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(50), default="pending")
+    # email: a campaign email. booking: an answer to a positive reply with the calendar link.
+    # referral: an answer to "wrong person" asking who to talk to.
+    kind: Mapped[str] = mapped_column(String(20), default="email", server_default="email")
+    # Message-ID of the lead's reply. The answer is sent in the same thread.
+    in_reply_to: Mapped[str | None] = mapped_column(String(500))
     reviewer_notes: Mapped[str | None] = mapped_column(Text)
     edited_subject: Mapped[str | None] = mapped_column(String(500))
     edited_body: Mapped[str | None] = mapped_column(Text)

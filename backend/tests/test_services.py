@@ -13,6 +13,7 @@ from app.services.email_generator import EmailGenerator
 from app.services.lead_scoring import LeadScoring
 from app.services.meeting_service import MeetingService
 from app.services.multi_language import MultiLanguageService
+from app.services.bounce import classify_report
 from app.services.reply_handler import ReplyHandler
 from app.services.retry_service import CircuitBreaker, RetryConfig, circuit_breakers, sync_retry
 from app.services.sender_service import SenderService, SuppressedLeadError
@@ -132,7 +133,8 @@ def test_opt_out_phrases_are_negative_without_a_model(body):
 
 def test_quoted_original_does_not_trigger_opt_out():
     body = "Sounds good, call me Tuesday.\n\n> If this is not useful, reply 'unsubscribe' and I will stop."
-    assert asyncio.run(ReplyHandler.classify(body)) == "neutral"
+    # Without a model the keyword rules read the person's own words as a yes; the quoted "unsubscribe" is ignored.
+    assert asyncio.run(ReplyHandler.classify(body)) == "positive"
 
 
 def _report(action, status, with_original=True):
@@ -145,12 +147,12 @@ def _report(action, status, with_original=True):
     return email.message_from_string(raw + "--B--\n")
 
 def test_bounce_report_gives_the_original_message_id():
-    assert ReplyHandler._bounced_message_ids(_report("failed", "5.1.1")) == ["<abc123@coldemail.local>"]
+    assert classify_report(_report("failed", "5.1.1")) == ("hard", ["<abc123@coldemail.local>"])
 
 def test_delay_notice_and_normal_mail_are_not_bounces():
     import email
-    assert ReplyHandler._bounced_message_ids(_report("delayed", "4.4.1")) == []
-    assert ReplyHandler._bounced_message_ids(email.message_from_string("Subject: Re: Hi\n\nSounds good")) == []
+    assert classify_report(_report("delayed", "4.4.1")) == (None, [])
+    assert classify_report(email.message_from_string("Subject: Re: Hi\n\nSounds good")) == (None, [])
 
 def test_out_of_office_is_recognised():
     assert asyncio.run(ReplyHandler.classify("I am out of the office until Monday.")) == "out_of_office"
@@ -158,17 +160,20 @@ def test_out_of_office_is_recognised():
 
 # --- email generation
 
-def generate(text):
+def generate(text, check='{"unsupported": []}'):
     g = EmailGenerator(); g.client = MagicMock()
-    g.client.messages.create.return_value = NS(content=[NS(type="thinking", thinking="..."), NS(type="text", text=text)])
-    camp = NS(subject_template="Hi {{ lead.first_name }}", body_template="Hello {{ lead.first_name }}")
-    return asyncio.run(g.generate_personalized_email(lead(), camp)), g.client.messages.create.call_args.kwargs
+    g.client.messages.create.side_effect = [NS(content=[NS(type="thinking", thinking="..."), NS(type="text", text=t)]) for t in (text, check)]
+    camp = NS(subject_template="Hi {{ lead.first_name }}", body_template="Hello {{ lead.first_name }}", sender_name="Sam")
+    out = asyncio.run(g.generate_personalized_email(lead(), camp))
+    return out, [c.kwargs for c in g.client.messages.create.call_args_list]
 
 
 def test_generator_reads_json_inside_a_code_fence():
-    out, kwargs = generate('```json\n{"subject": "S1", "body_text": "B", "body_html": "<p>B</p>"}\n```')
-    assert out == {"subject": "S1", "body_text": "B", "body_html": "<p>B</p>"}
-    assert kwargs["model"] == settings.anthropic_model and "temperature" not in kwargs
+    out, calls = generate('```json\n{"subject": "Quick question", "body_text": "Hi Asha. Worth a short call?", "evidence": null}\n```')
+    assert (out["subject"], out["body_text"], out["body_html"]) == ("Quick question", "Hi Asha. Worth a short call?", "<p>Hi Asha. Worth a short call?</p>")
+    assert out["claim_check"] == {"by": settings.anthropic_check_model, "removed": []} and out["evidence_id"] is None and out["step_type"] == "first"
+    # The writer, then the smaller checking model.
+    assert [c["model"] for c in calls] == [settings.anthropic_model, settings.anthropic_check_model] and "temperature" not in calls[0]
 
 
 def test_generator_falls_back_to_template_on_bad_reply():

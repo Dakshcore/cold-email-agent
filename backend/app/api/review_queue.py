@@ -20,7 +20,7 @@ async def _run(coro):
 @router.get("/pending")
 async def get_pending(ws: uuid.UUID = Depends(workspace_id), db: AsyncSession = Depends(get_db)):
     reviews = await ReviewQueueService.get_pending_reviews(ws, db)
-    return [{"id":str(r.id),"lead_id":str(r.lead_id),"subject":r.subject,"body_text":r.body_text,"status":r.status} for r in reviews]
+    return [{"id":str(r.id),"lead_id":str(r.lead_id),"subject":r.subject,"body_text":r.body_text,"status":r.status,"kind":r.kind or "email","in_reply_to":r.in_reply_to} for r in reviews]
 
 @router.post("/{review_id}/approve")
 async def approve_review(review_id: uuid.UUID, ws: uuid.UUID = Depends(workspace_id), db: AsyncSession = Depends(get_db)): return await _run(ReviewQueueService.approve(review_id, ws, db))

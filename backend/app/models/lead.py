@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime, timezone
-from sqlalchemy import String, Boolean, DateTime, Float, ForeignKey, UniqueConstraint, Enum as SAEnum
+from sqlalchemy import String, Boolean, Integer, DateTime, Float, ForeignKey, UniqueConstraint, Enum as SAEnum
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 from app.database import Base
@@ -23,10 +23,16 @@ class Lead(Base):
     company: Mapped[str | None] = mapped_column(String(255))
     title: Mapped[str | None] = mapped_column(String(255))
     linkedin_url: Mapped[str | None] = mapped_column(String(500))
+    # The company website, when the import gave one. Research reads it; without it, the email domain is used.
+    website: Mapped[str | None] = mapped_column(String(500))
+    # IANA name such as Europe/London. Emails reach the lead inside the campaign's hours in this zone.
+    timezone: Mapped[str | None] = mapped_column(String(64))
     status: Mapped[LeadStatus] = mapped_column(SAEnum(LeadStatus), default=LeadStatus.NEW)
     email_verified: Mapped[bool] = mapped_column(Boolean, default=False)
     verification_score: Mapped[float | None] = mapped_column(Float)
     enrichment_data: Mapped[dict | None] = mapped_column(JSONB, default=dict)
     do_not_contact: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Temporary delivery failures so far. At three the address is treated as dead.
+    soft_bounces: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))

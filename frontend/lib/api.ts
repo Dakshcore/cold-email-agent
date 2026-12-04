@@ -72,7 +72,27 @@ export const getCampaigns = () => api.get('/campaigns/');
 export const getDashboard = () => api.get('/analytics/dashboard');
 export const getFunnel = () => api.get('/analytics/funnel');
 export const getPendingReviews = () => api.get('/review/pending');
+export const startAbTest = (id: string, data: any) => api.post(`/campaigns/${id}/ab-test`, data);
+export const getAbTest = (id: string) => api.get(`/campaigns/${id}/ab-test`);
+export const getEvidence = (leadId: string) => api.get(`/leads/${leadId}/evidence`);
+export const researchLead = (leadId: string) => api.post(`/leads/${leadId}/research`);
+export const addEvidence = (leadId: string, data: { text: string; source_url: string }) => api.post(`/leads/${leadId}/evidence`, data);
 export const approveReview = (id: string) => api.post(`/review/${id}/approve`);
 export const rejectReview = (id: string, notes = '') => api.post(`/review/${id}/reject`, null, { params: notes ? { notes } : {} });
+
+export const getMailboxHealth = () => api.get('/mailboxes/health');
+export const addMailbox = (data: any) => api.post('/mailboxes/', data);
+export const updateMailbox = (id: string, data: any) => api.patch(`/mailboxes/${id}`, data);
+export const deleteMailbox = (id: string) => api.delete(`/mailboxes/${id}`);
+export const testMailbox = (id: string) => api.post(`/mailboxes/${id}/test`);
+export const getDomainProviders = () => api.get('/domains/providers');
+export const getDomains = () => api.get('/domains/');
+export const addDomain = (data: any) => api.post('/domains/', data);
+export const updateDomain = (id: string, data: any) => api.patch(`/domains/${id}`, data);
+export const checkDomain = (id: string) => api.post(`/domains/${id}/check`);
+export const applyCloudflare = (id: string) => api.post(`/domains/${id}/cloudflare`);
+export const deleteDomain = (id: string) => api.delete(`/domains/${id}`);
+export const getDmarcSummary = () => api.get('/domains/dmarc/summary');
+export const uploadDmarc = (file: File) => { const fd = new FormData(); fd.append('file', file); return api.post('/domains/dmarc/upload', fd); };
 
 export default api;

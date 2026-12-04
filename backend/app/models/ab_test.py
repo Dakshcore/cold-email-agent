@@ -16,6 +16,8 @@ class ABTest(Base):
     status: Mapped[str] = mapped_column(String(50), default="running")
     winner_variant: Mapped[str | None] = mapped_column(String(10))
     confidence_level: Mapped[float | None] = mapped_column(Float)
+    # Smallest always-valid p-value seen so far. It only goes down, so checking every hour does not inflate false winners.
+    p_value: Mapped[float | None] = mapped_column(Float)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 

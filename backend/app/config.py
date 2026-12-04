@@ -40,6 +40,32 @@ class Settings(BaseSettings):
     enable_linkedin_enrichment: bool = True
     # Comma-separated inboxes you own. Warmup sends only to these, and to nobody when empty.
     warmup_seed_addresses: str = ""
+    # Warmup ramp: emails on day one, daily growth, and the most warmup emails a mailbox sends per day.
+    warmup_start_per_day: int = 5
+    warmup_growth: float = 0.2
+    warmup_max_per_day: int = 20
+    # Warmup emails go out at random moments inside these hours, Monday to Friday.
+    warmup_timezone: str = "UTC"
+    warmup_hours: str = "9-17"
+    # Share of warmup emails that the receiving inbox answers.
+    warmup_reply_rate: float = 0.3
+    # Health check, over the last 7 days. Above this bounce rate (percent) a mailbox is slowed
+    # right down and its warmup paused. Below this open rate (percent) it is slowed down.
+    max_bounce_rate: float = 3.0
+    min_open_rate: float = 15.0
+    # Research: posts older than this many days are not "recent" and are not used.
+    research_max_age_days: int = 120
+    # Research reads company websites. Addresses on private networks are refused unless this is true (local testing only).
+    research_allow_private_hosts: bool = False
+    # Smaller model that checks every written email against its sources and removes what they do not back.
+    anthropic_check_model: str = "claude-haiku-5-5"
+    # At most this many emails (first emails and follow-ups) to people at one company in any 7 days.
+    max_touches_per_company_per_week: int = 2
+    # A/B tests: no winner before this many sends per variant, and only at this false-winner rate.
+    ab_min_sample: int = 100
+    ab_alpha: float = 0.05
+    # The reply-rate difference the test is tuned to find (0.02 = two percentage points).
+    ab_effect_size: float = 0.02
     max_emails_per_mailbox_per_day: int = 50
     min_delay_between_emails: int = 30
     max_delay_between_emails: int = 180

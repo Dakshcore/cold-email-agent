@@ -13,6 +13,7 @@ class CampaignLead(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     campaign_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("campaigns.id"))
     lead_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("leads.id"))
+    # 0: the first email is waiting for the lead's send window or the company limit. 1 and up: the next follow-up.
     current_step: Mapped[int] = mapped_column(Integer, default=1)
     last_contacted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     next_contact_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

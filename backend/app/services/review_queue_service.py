@@ -1,9 +1,10 @@
-import smtplib, uuid
+import re, smtplib, uuid
 from datetime import datetime, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update
 from app.models.review_queue import ReviewQueue
 from app.models.lead import Lead
+from app.models.email_log import EmailLog
 from app.services.sender_service import SenderService, SentNotRecorded
 
 class ReviewNotFound(Exception): pass
@@ -13,7 +14,7 @@ OPEN = ("pending", "edited")
 class ReviewQueueService:
     @staticmethod
     async def add_to_review(lead, campaign_id, subject, body_html, body_text, db):
-        review = ReviewQueue(lead_id=lead.id, campaign_id=campaign_id, subject=subject, body_html=body_html, body_text=body_text, status="pending")
+        review = ReviewQueue(lead_id=lead.id, campaign_id=campaign_id, subject=subject, body_html=body_html, body_text=body_text, status="pending", kind="email")
         db.add(review); await db.commit(); return review
 
     @staticmethod
@@ -41,7 +42,11 @@ class ReviewQueueService:
         # If the server dies mid-send the review stays "sending" and is not sent again.
         if not await ReviewQueueService._set(review_id, db, only_if=previous, status="sending"): raise ValueError("Review is already being sent")
         try:
-            await SenderService.send_email(lead=lead, campaign_id=review.campaign_id, subject=subject, body_html=body_html, body_text=review.body_text, db=db)
+            prefer = (await db.execute(select(EmailLog.sent_from).where(EmailLog.lead_id == lead.id, EmailLog.message_id.isnot(None)).order_by(EmailLog.sent_at.desc()).limit(1))).scalar_one_or_none()
+            # An edited body is HTML typed by the user; the plain-text part follows it.
+            body_text = review.body_text if not review.edited_body else re.sub(r"<[^>]+>", "", review.edited_body)
+            await SenderService.send_email(lead=lead, campaign_id=review.campaign_id, subject=subject, body_html=body_html, body_text=body_text, db=db,
+                in_reply_to=review.in_reply_to, prefer_sender=prefer, log_fields={"step_type": "reply" if review.kind != "email" else None})
         except SentNotRecorded: raise
         except smtplib.SMTPRecipientsRefused:
             await ReviewQueueService._set(review_id, db, status="rejected", reviewer_notes="The mail server refused this address", reviewed_at=datetime.now(timezone.utc)); raise

@@ -4,9 +4,10 @@ from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from app.database import get_db
-from app.api import leads, campaigns, tracking, auth, analytics, review_queue, meetings, compliance
+from app.api import leads, campaigns, tracking, auth, analytics, review_queue, meetings, compliance, mailboxes, domains
 from app.config import settings
 from app.services.observability import observability_middleware
+from app.services.deliverability_service import DeliverabilityService
 from app.middleware.auth import get_current_workspace
 from prometheus_client import generate_latest
 
@@ -25,6 +26,8 @@ app.include_router(compliance.router, prefix="/api/compliance", tags=["complianc
 app.include_router(analytics.router, prefix="/api/analytics", tags=["analytics"], dependencies=[Depends(get_current_workspace)])
 app.include_router(review_queue.router, prefix="/api/review", tags=["review"], dependencies=[Depends(get_current_workspace)])
 app.include_router(meetings.router, prefix="/api/meetings", tags=["meetings"], dependencies=[Depends(get_current_workspace)])
+app.include_router(mailboxes.router, prefix="/api/mailboxes", tags=["mailboxes"], dependencies=[Depends(get_current_workspace)])
+app.include_router(domains.router, prefix="/api/domains", tags=["domains"], dependencies=[Depends(get_current_workspace)])
 
 @app.get("/api/health")
 async def health(db: AsyncSession = Depends(get_db)):
@@ -33,4 +36,6 @@ async def health(db: AsyncSession = Depends(get_db)):
     return {"status":"ok" if db_status == "ok" else "degraded","database":db_status,"redis":"ok","version":"2.0.0"}
 
 @app.get("/metrics")
-async def metrics(_: str = Depends(get_current_workspace)): return Response(content=generate_latest(), media_type="text/plain")
+async def metrics(_: str = Depends(get_current_workspace), db: AsyncSession = Depends(get_db)):
+    await DeliverabilityService.export_gauges(db)
+    return Response(content=generate_latest(), media_type="text/plain")
