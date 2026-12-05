@@ -4,12 +4,13 @@ from sqlalchemy import select
 from app.database import get_db
 from app.middleware.auth import workspace_id
 from app.models.campaign import Campaign
-from app.schemas.campaign import CampaignCreate, CampaignResponse, ABTestCreate
+from app.schemas.campaign import CampaignCreate, CampaignResponse, CampaignUpdate, ABTestCreate
 from app.models.ab_test import ABTest
 from app.services.ab_testing_service import ABTestingService
 from app.config import settings
 from app.tasks.send_emails import send_campaign_emails
 from app.services.compliance_service import ComplianceService
+from app.services.audit import AuditService
 import uuid
 
 router = APIRouter()
@@ -23,7 +24,7 @@ async def own_campaign(campaign_id: uuid.UUID, ws: uuid.UUID, db: AsyncSession) 
 @router.post("/", response_model=CampaignResponse)
 async def create_campaign(data: CampaignCreate, ws: uuid.UUID = Depends(workspace_id), db: AsyncSession = Depends(get_db)):
     campaign = Campaign(workspace_id=ws, name=data.name, subject_template=data.subject_template, body_template=data.body_template, sender_name=data.sender_name, sender_email=data.sender_email,
-        sequence_steps=[s.model_dump() for s in data.sequence_steps], send_window=data.send_window, timezone=data.timezone)
+        sequence_steps=[s.model_dump() for s in data.sequence_steps], send_window=data.send_window, timezone=data.timezone, auto_send=data.auto_send)
     db.add(campaign); await db.commit(); await db.refresh(campaign)
     return campaign
 
@@ -31,6 +32,15 @@ async def create_campaign(data: CampaignCreate, ws: uuid.UUID = Depends(workspac
 async def list_campaigns(ws: uuid.UUID = Depends(workspace_id), db: AsyncSession = Depends(get_db)):
     result = await db.execute(select(Campaign).where(Campaign.workspace_id == ws).order_by(Campaign.created_at.desc()))
     return result.scalars().all()
+
+@router.patch("/{campaign_id}", response_model=CampaignResponse)
+async def update_campaign(campaign_id: uuid.UUID, data: CampaignUpdate, ws: uuid.UUID = Depends(workspace_id), db: AsyncSession = Depends(get_db)):
+    campaign = await own_campaign(campaign_id, ws, db)
+    if data.auto_send is not None and data.auto_send != campaign.auto_send:
+        campaign.auto_send = data.auto_send
+        await AuditService.record(db, ws, "campaign_updated", campaign_id=str(campaign_id), auto_send=data.auto_send)
+    await db.commit(); await db.refresh(campaign)
+    return campaign
 
 @router.post("/{campaign_id}/send")
 async def trigger_campaign(campaign_id: uuid.UUID, ws: uuid.UUID = Depends(workspace_id), db: AsyncSession = Depends(get_db)):

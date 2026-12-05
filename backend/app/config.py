@@ -68,6 +68,15 @@ class Settings(BaseSettings):
     ab_alpha: float = 0.05
     # The reply-rate difference the test is tuned to find (0.02 = two percentage points).
     ab_effect_size: float = 0.02
+    # Review before sending. Every campaign email waits in the review queue, unless its campaign allows
+    # auto-send and the mailbox it would go out from has proven itself: at least this many campaign emails
+    # sent, and fewer bounces than this share among the most recent of them.
+    auto_send_min_sends: int = 100
+    auto_send_max_bounce_rate: float = 0.02
+    # Honest analytics: a click this soon after the send, or a second link clicked this soon after the
+    # first, is taken to be a mail security scanner, not a person.
+    bot_click_seconds: int = 60
+    bot_click_burst_seconds: int = 2
     max_emails_per_mailbox_per_day: int = 50
     min_delay_between_emails: int = 30
     max_delay_between_emails: int = 180

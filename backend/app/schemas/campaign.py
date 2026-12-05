@@ -25,6 +25,9 @@ class CampaignCreate(BaseModel):
     sequence_steps: list[SequenceStep] = Field(default_factory=list, max_length=10)
     send_window: str = "9-17"
     timezone: str = "UTC"
+    # False (default): every email waits in the review queue. True: emails from a mailbox that has proven
+    # itself go out without review (see AUTO_SEND_MIN_SENDS and AUTO_SEND_MAX_BOUNCE_RATE).
+    auto_send: bool = False
 
     @field_validator("send_window")
     @classmethod
@@ -46,8 +49,11 @@ class CampaignCreate(BaseModel):
 
 class CampaignResponse(BaseModel):
     id: UUID; name: str; sender_name: str; sender_email: str; created_at: datetime
-    sequence_steps: list[dict] = []; send_window: str = "9-17"; timezone: str = "UTC"
+    sequence_steps: list[dict] = []; send_window: str = "9-17"; timezone: str = "UTC"; auto_send: bool = False
     class Config: from_attributes = True
+
+class CampaignUpdate(BaseModel):
+    auto_send: bool | None = None
 
 class ABVariant(BaseModel):
     subject: str = ""

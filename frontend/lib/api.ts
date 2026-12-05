@@ -78,6 +78,8 @@ export const getEvidence = (leadId: string) => api.get(`/leads/${leadId}/evidenc
 export const researchLead = (leadId: string) => api.post(`/leads/${leadId}/research`);
 export const addEvidence = (leadId: string, data: { text: string; source_url: string }) => api.post(`/leads/${leadId}/evidence`, data);
 export const approveReview = (id: string) => api.post(`/review/${id}/approve`);
+export const editReview = (id: string, edited_subject: string, edited_body: string) => api.post(`/review/${id}/edit`, null, { params: { edited_subject, edited_body } });
+export const updateCampaign = (id: string, data: { auto_send?: boolean }) => api.patch(`/campaigns/${id}`, data);
 export const rejectReview = (id: string, notes = '') => api.post(`/review/${id}/reject`, null, { params: notes ? { notes } : {} });
 
 export const getMailboxHealth = () => api.get('/mailboxes/health');

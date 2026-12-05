@@ -14,7 +14,7 @@ from app.services.spam_prevention import SpamPrevention
 from app.services.compliance_service import ComplianceService
 from app.services.bounce import SOFT, classify_smtp, apply_bounce
 from app.services.pacing import PacingService
-from app.services import jurisdiction
+from app.services import jurisdiction, review_policy
 from app.services.audit import AuditService
 from app.services.suppression import SuppressionService
 from app.services.retry_service import sync_retry, RetryConfig
@@ -54,13 +54,15 @@ class SenderService:
     @track_latency(SMTP_SEND_DURATION)
     async def send_email(lead: Lead, campaign_id: uuid.UUID | None, subject: str, body_html: str, body_text: str, db: AsyncSession,
                          paced: bool = False, in_reply_to: str | None = None, prefer_sender: str | None = None, log_fields: dict | None = None,
-                         first_contact: bool = True):
+                         first_contact: bool = True, review: str | None = None):
         """paced: an automatic campaign email, held to the per-company weekly limit (raises NotNow).
         in_reply_to: the Message-ID this email answers, so it lands in the same thread.
         prefer_sender: send from this mailbox when it has room, so a thread keeps one sender.
         log_fields: extra EmailLog columns (evidence, claim check, step type).
         first_contact: False for an answer to a lead who wrote to us. Their country's rules for unsolicited
-        email do not apply to it; the suppression list still does."""
+        email do not apply to it; the suppression list still does.
+        review: None sends now. "always" or "unless_trusted" raise HeldForReview (nothing sent) when the email
+        must be approved first; see app/services/review_policy.py."""
         # Both checks run before anything touches SMTP and neither marks the lead as bounced.
         if not SenderService.can_email(lead): raise SuppressedLeadError(f"Lead {lead.id} must not be emailed (opted out, bounced or invalid)")
         ComplianceService.require_identity()
@@ -76,6 +78,16 @@ class SenderService:
             await db.commit(); raise RefusedByLaw(verdict.reason)
         why = jurisdiction.footer_lines(lead, verdict, settings.company_name.strip()) if first_contact else []
         if paced: await PacingService.hold_company_slot(lead, db)
+        mailbox = await MailboxService.get_available_mailbox(lead.workspace_id, db, prefer=prefer_sender)
+        if mailbox:
+            sender = mailbox.email; sh, sp = mailbox.smtp_host, mailbox.smtp_port; su, pw = mailbox.smtp_user, mailbox.smtp_password
+        elif await MailboxService.has_mailboxes(lead.workspace_id, db):
+            # Full mailboxes must not spill over into the default account: that would hide the cap.
+            raise DailyCapReached("Every mailbox of this workspace has reached its daily limit")
+        else:
+            sender = settings.smtp_user; sh, sp = settings.smtp_host, settings.smtp_port; su, pw = settings.smtp_user, settings.smtp_password
+        # Review before sending: stop here, before anything is added to the email, when a person must approve it first.
+        await review_policy.check(sender, review, db)
         extra = {k: v for k, v in (log_fields or {}).items() if k in ("evidence_id", "evidence_url", "claim_check", "step_type")}
         extra.update(jurisdiction=verdict.country, legal_basis=verdict.basis if first_contact else "reply")
         tracking_id = str(uuid.uuid4())
@@ -90,14 +102,6 @@ class SenderService:
         msg["To"] = lead.email; msg["Subject"] = subject; msg["Message-ID"] = message_id_for(tracking_id); msg["Date"] = formatdate(localtime=False)
         msg["List-Unsubscribe"] = f"<{unsubscribe_url}>"; msg["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
         if in_reply_to: msg["In-Reply-To"] = in_reply_to; msg["References"] = in_reply_to
-        mailbox = await MailboxService.get_available_mailbox(lead.workspace_id, db, prefer=prefer_sender)
-        if mailbox:
-            sender = mailbox.email; sh, sp = mailbox.smtp_host, mailbox.smtp_port; su, pw = mailbox.smtp_user, mailbox.smtp_password
-        elif await MailboxService.has_mailboxes(lead.workspace_id, db):
-            # Full mailboxes must not spill over into the default account: that would hide the cap.
-            raise DailyCapReached("Every mailbox of this workspace has reached its daily limit")
-        else:
-            sender = settings.smtp_user; sh, sp = settings.smtp_host, settings.smtp_port; su, pw = settings.smtp_user, settings.smtp_password
         msg["From"] = sender
         await SenderService._hold_daily_slot(sender, mailbox, db)
         msg.attach(MIMEText(body_text, "plain")); msg.attach(MIMEText(body_html, "html"))

@@ -12,6 +12,7 @@ from app.models.mailbox import Mailbox
 from app.services.deliverability_service import DeliverabilityService
 from app.services.mailbox_service import MailboxService
 from app.services.warmup_service import WarmupService
+from app.services import review_policy
 
 router = APIRouter()
 
@@ -59,10 +60,14 @@ async def mailbox_health(ws: uuid.UUID = Depends(workspace_id), db: AsyncSession
     out = []
     for m in rows:
         s = await DeliverabilityService.stats(m.email, db)
-        out.append({**view(m), **s, "live_score": DeliverabilityService.score(s), "state": DeliverabilityService.decide(m.throttle, s)[2]})
-    return {"mailboxes": out, "partners_configured": len(WarmupService.seed_addresses()),
+        out.append({**view(m), **s, "live_score": DeliverabilityService.score(s), "state": DeliverabilityService.decide(m.throttle, s)[2],
+                    "trust": await review_policy.sender_record(m.email, db)})
+    # With no mailboxes, campaigns send from the default SMTP account; its record decides auto-send then.
+    default = {"email": settings.smtp_user, **await review_policy.sender_record(settings.smtp_user, db)} if settings.smtp_user and not rows else None
+    return {"mailboxes": out, "default_account_trust": default, "partners_configured": len(WarmupService.seed_addresses()),
             "rules": {"max_bounce_rate": settings.max_bounce_rate, "min_open_rate": settings.min_open_rate, "warmup_start_per_day": settings.warmup_start_per_day,
-                      "warmup_growth_percent": round(settings.warmup_growth * 100), "warmup_max_per_day": settings.warmup_max_per_day, "warmup_hours": settings.warmup_hours, "warmup_timezone": settings.warmup_timezone}}
+                      "warmup_growth_percent": round(settings.warmup_growth * 100), "warmup_max_per_day": settings.warmup_max_per_day, "warmup_hours": settings.warmup_hours, "warmup_timezone": settings.warmup_timezone,
+                      "auto_send_min_sends": settings.auto_send_min_sends, "auto_send_max_bounce_rate": settings.auto_send_max_bounce_rate}}
 
 @router.post("/health/refresh")
 async def refresh_health(ws: uuid.UUID = Depends(workspace_id), db: AsyncSession = Depends(get_db)):

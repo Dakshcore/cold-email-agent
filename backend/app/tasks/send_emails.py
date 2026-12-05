@@ -10,6 +10,7 @@ from app.services.sender_service import SenderService, DailyCapReached, RefusedB
 from app.services.compliance_service import SenderIdentityError
 from app.services.sequence_service import pause_between_emails, send_step
 from app.services.pacing import PacingService, NotNow
+from app.services.review_policy import QueuedForReview
 from app.services.locks import exclusive, still_held, Busy
 from app.models.campaign import Campaign
 from app.models.campaign_lead import CampaignLead
@@ -36,7 +37,7 @@ async def _send(cid, lock, db):
     # lead list: a send goes to every sendable lead, 50 at a time.
     leads = await LeadService.get_sendable_leads(db, campaign, limit=50)
     steps = campaign.sequence_steps or []
-    generator = EmailGenerator(); sent = failed = scheduled = refused = 0; attempted = False
+    generator = EmailGenerator(); sent = failed = scheduled = refused = queued = 0; attempted = False
     def row(claim_id): return update(CampaignLead).where(CampaignLead.id == claim_id).execution_options(synchronize_session=False)
     for lead in leads:
         if not still_held(lock): logger.warning("send_campaign_emails: lost the lock on campaign %s, stopping", cid); break
@@ -55,6 +56,11 @@ async def _send(cid, lock, db):
         attempted = True
         try:
             await send_step(generator, lead, campaign, 0, db)
+        except QueuedForReview as e:
+            # Written and put in the review queue. The claim stays, inactive, until a person approves the
+            # email (the sequence run then sends it inside the lead's hours) or rejects it.
+            logger.info("First email to lead %s waits for review: %s", lead.id, e.reason)
+            await db.execute(row(claim_id).values(current_step=0, active=False, next_contact_at=None)); await db.commit(); queued += 1; continue
         except NotNow as e:
             # The lead's company has had its emails for the week. Same as above: wait, then send.
             logger.info("First email to lead %s waits: %s", lead.id, e.reason)
@@ -84,4 +90,4 @@ async def _send(cid, lock, db):
         await db.execute(row(claim_id).values(last_contacted_at=now,
             next_contact_at=now + timedelta(days=steps[0].get("delay_days", 3)) if steps else None, active=bool(steps)))
         await db.commit(); sent += 1
-    return {"sent": sent, "failed": failed, "scheduled": scheduled, "refused": refused}
+    return {"sent": sent, "failed": failed, "scheduled": scheduled, "refused": refused, "queued": queued}

@@ -22,6 +22,12 @@ class EmailLog(Base):
     opened_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     clicked: Mapped[bool] = mapped_column(Boolean, default=False)
     clicked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # The same, counting only opens and clicks that look like a person (see app/services/tracking_service.py).
+    # Apple Mail Privacy Protection fetches the pixel for the reader, and mail scanners follow links on delivery.
+    human_opened: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    human_opened_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    human_clicked: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    human_clicked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     replied: Mapped[bool] = mapped_column(Boolean, default=False)
     bounced: Mapped[bool] = mapped_column(Boolean, default=False)
     # "hard" (the address is dead) or "soft" (a temporary failure). Empty when not bounced.

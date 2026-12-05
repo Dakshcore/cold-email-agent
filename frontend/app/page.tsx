@@ -21,11 +21,11 @@ export default function Dashboard() {
       .finally(() => setLoading(false));
   }, []);
 
-  const cards = stats ? [
+  const cards: { label: string; value: any; note?: string }[] = stats ? [
     { label: "Total Leads", value: num(stats.total_leads) },
     { label: "Emails Sent", value: num(stats.total_sent) },
-    { label: "Open Rate", value: pct(stats.open_rate, stats.total_opened, stats.total_sent) },
-    { label: "Replies", value: num(stats.total_replied) },
+    { label: "Click Rate", value: pct(stats.click_rate, stats.human_clicks, stats.total_delivered), note: "People only, scanners left out" },
+    { label: "Reply Rate", value: pct(stats.reply_rate, stats.leads_replied, stats.leads_delivered), note: `${num(stats.out_of_office_only)} out-of-office not counted` },
   ] : [];
 
   return (
@@ -38,6 +38,7 @@ export default function Dashboard() {
           <div key={c.label} className="bg-white p-6 rounded-lg shadow">
             <p className="text-gray-500 text-sm">{c.label}</p>
             <p className="text-3xl font-bold">{c.value}</p>
+            {c.note && <p className="text-xs text-gray-500 mt-1">{c.note}</p>}
           </div>
         ))}
       </div>

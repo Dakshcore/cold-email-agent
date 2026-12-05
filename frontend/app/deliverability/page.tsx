@@ -138,13 +138,13 @@ export default function DeliverabilityPage() {
       {/* ---------------------------------------------------------------- mailboxes */}
       <section className="bg-white p-6 rounded-lg shadow mb-8">
         <h2 className="text-xl font-bold mb-1">Mailboxes</h2>
-        {rules && <p className="text-gray-600 mb-4">A warming mailbox starts at {rules.warmup_start_per_day} emails a day and grows {rules.warmup_growth_percent}% a day up to its limit. Warmup mail goes out at random times, {rules.warmup_hours} {rules.warmup_timezone}, Monday to Friday. A bounce rate over {rules.max_bounce_rate}% pauses the warmup, and an open rate under {rules.min_open_rate}% slows the mailbox down. Figures cover the last 7 days.</p>}
+        {rules && <p className="text-gray-600 mb-4">A warming mailbox starts at {rules.warmup_start_per_day} emails a day and grows {rules.warmup_growth_percent}% a day up to its limit. Warmup mail goes out at random times, {rules.warmup_hours} {rules.warmup_timezone}, Monday to Friday. A bounce rate over {rules.max_bounce_rate}% pauses the warmup, and an open rate under {rules.min_open_rate}% slows the mailbox down. Figures cover the last 7 days. A campaign with auto-send on sends without review only from a mailbox with at least {rules.auto_send_min_sends} campaign emails sent and under {Math.round(rules.auto_send_max_bounce_rate * 1000) / 10}% of the latest of them bounced.</p>}
         {mailboxes.length === 0 && <p className="text-gray-500 mb-4">No mailboxes connected yet. Mail goes out through the account in your server settings.</p>}
         {mailboxes.length === 1 && health?.partners_configured === 0 && <p className="text-amber-700 mb-4">Warmup needs a second inbox to write to. Connect another mailbox, or set WARMUP_SEED_ADDRESSES.</p>}
         {mailboxes.length > 0 && (
           <div className="overflow-x-auto mb-6">
             <table className="w-full text-sm">
-              <thead><tr className="text-left text-gray-500"><th className="py-1 pr-3">Mailbox</th><th className="pr-3">Health</th><th className="pr-3">Today</th><th className="pr-3">Bounce rate</th><th className="pr-3">Open rate</th><th className="pr-3">Spam folder</th><th className="pr-3">Warmup</th><th></th></tr></thead>
+              <thead><tr className="text-left text-gray-500"><th className="py-1 pr-3">Mailbox</th><th className="pr-3">Health</th><th className="pr-3">Today</th><th className="pr-3">Bounce rate</th><th className="pr-3">Open rate</th><th className="pr-3">Spam folder</th><th className="pr-3">Auto-send</th><th className="pr-3">Warmup</th><th></th></tr></thead>
               <tbody>
                 {mailboxes.map((m) => (
                   <tr key={m.id} className="border-t align-top">
@@ -156,6 +156,8 @@ export default function DeliverabilityPage() {
                     <td className="pr-3 py-2">{m.bounce_rate}%<p className="text-xs text-gray-500">{m.hard_bounces} hard, {m.soft_bounces} soft of {m.attempts}</p></td>
                     <td className="pr-3 py-2">{m.delivered ? `${m.open_rate}%` : "no data"}<p className="text-xs text-gray-500">{m.opened} of {m.delivered}</p></td>
                     <td className="pr-3 py-2">{m.placements_checked ? `${m.spam_rate}%` : "no data"}<p className="text-xs text-gray-500">{m.spam} of {m.placements_checked} warmup emails</p></td>
+                    <td className="pr-3 py-2">{m.trust?.trusted ? <span className="text-green-700 font-medium">Allowed</span> : <span className="text-gray-700">Review first</span>}
+                      {m.trust && <p className="text-xs text-gray-500">{m.trust.trusted ? `${m.trust.sent} sends, ${Math.round(m.trust.bounce_rate * 1000) / 10}% bounced` : m.trust.reason}</p>}</td>
                     <td className="pr-3 py-2">
                       {m.warmup_paused_reason ? <><span className="text-red-700 font-medium">Paused</span><p className="text-xs text-red-700">{m.warmup_paused_reason}</p></>
                         : m.warmup_enabled ? <>Day {m.warmup_day}<p className="text-xs text-gray-500">{m.warmup_target_today} warmup emails today</p></> : <span className="text-gray-500">Off</span>}

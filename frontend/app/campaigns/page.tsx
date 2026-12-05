@@ -1,6 +1,6 @@
 "use client";
 import { useState } from "react";
-import { createCampaign, triggerCampaign, startAbTest, getAbTest, errorMessage } from "@/lib/api";
+import { createCampaign, triggerCampaign, updateCampaign, startAbTest, getAbTest, errorMessage } from "@/lib/api";
 
 type Step = { type: string; delay_days: number; body_template: string };
 // Each follow-up has one job. The writer is told which.
@@ -19,20 +19,27 @@ export default function CampaignsPage() {
   const [window, setWindow] = useState("9-17"); const [zone, setZone] = useState("UTC");
   const [subjectB, setSubjectB] = useState(""); const [test, setTest] = useState<any>(null);
   const [error, setError] = useState(""); const [message, setMessage] = useState("");
+  const [autoSend, setAutoSend] = useState(false);
   const setStep = (i: number, change: Partial<Step>) => setSteps(steps.map((s, j) => (j === i ? { ...s, ...change } : s)));
   const handleCreate = async () => {
     setError(""); setMessage("");
     try {
       const res = await createCampaign({ name, subject_template: subject, body_template: body, sender_name: senderName, sender_email: senderEmail,
-        sequence_steps: steps, send_window: window, timezone: zone });
+        sequence_steps: steps, send_window: window, timezone: zone, auto_send: autoSend });
       setCampaignId(res.data.id);
       setMessage("Campaign created.");
     } catch (err) { setError(errorMessage(err, "Could not create campaign")); }
   };
   const handleSend = async () => {
     setError(""); setMessage("");
-    try { await triggerCampaign(campaignId); setMessage("Campaign send started. Leads outside their sending hours get their email when the window opens."); }
+    try { await triggerCampaign(campaignId); setMessage(autoSend ? "Campaign send started. Emails from a mailbox without a clean record yet wait in the review queue."
+      : "Campaign started. Each email is written and waits in the review queue for your approval."); }
     catch (err) { setError(errorMessage(err, "Could not send campaign")); }
+  };
+  const toggleAutoSend = async (value: boolean) => {
+    setAutoSend(value); if (!campaignId) return;
+    try { await updateCampaign(campaignId, { auto_send: value }); setMessage(value ? "Auto-send on." : "Auto-send off: every email waits for review."); }
+    catch (err) { setAutoSend(!value); setError(errorMessage(err, "Could not change auto-send")); }
   };
   const handleTest = async () => {
     setError(""); setMessage("");
@@ -73,6 +80,10 @@ export default function CampaignsPage() {
           ))}
           <button onClick={() => setSteps([...steps, { type: steps.length ? "question" : "value", delay_days: 3, body_template: "" }])} className="border px-3 py-1 rounded text-sm">Add follow-up</button>
         </div>
+        <label className="flex gap-2 items-start text-sm">
+          <input type="checkbox" checked={autoSend} onChange={e => toggleAutoSend(e.target.checked)} className="mt-1" />
+          <span>Auto-send once a mailbox has proven itself. Off: you approve every email in the review queue. On: emails from a mailbox with enough sends and a low bounce rate go out without review; the rest still wait for you.</span>
+        </label>
         <button onClick={handleCreate} className="bg-blue-600 text-white px-4 py-2 rounded">Create Campaign</button>
         {campaignId && <button onClick={handleSend} className="bg-green-600 text-white px-4 py-2 rounded ml-4">Send Now</button>}
         {campaignId && (
