@@ -28,9 +28,11 @@ DATA_DIR = Path(os.environ.get("COLD_EMAIL_DATA", Path(__file__).resolve().paren
 DAILY_CAP = int(os.environ.get("COLD_EMAIL_DAILY_CAP", "20"))
 
 FIELDS = [
-    "email", "name", "title", "company", "domain", "linkedin_url",
+    "email", "name", "title", "company", "domain", "linkedin_url", "website",
     "campaign", "email_verified", "hook", "hook_source",
     "status", "draft_url", "added_at", "updated_at",
+    # Added for the personal tool: the thread a follow-up answers, and the evidence trail.
+    "message_id", "subject", "sent_at", "replied_at", "followups", "score", "why",
 ]
 STATUSES = {"found", "drafted", "sent", "replied", "bounced", "skipped"}
 
@@ -145,6 +147,25 @@ def set_status(email: str, status: str, draft_url: str = "") -> dict:
             save(rows)
             if status == "bounced":
                 suppress(email)
+            return row
+    raise KeyError(f"{email} is not in the ledger")
+
+
+def update(email: str, **fields) -> dict:
+    """Set any columns on one row (message id, subject, sent time, score...). Unknown names raise."""
+    unknown = set(fields) - set(FIELDS) - {"email"}
+    if unknown:
+        raise ValueError(f"unknown ledger fields: {sorted(unknown)}")
+    if "status" in fields and fields["status"] not in STATUSES:
+        raise ValueError(f"status must be one of {sorted(STATUSES)}")
+    email = norm(email)
+    rows = load()
+    for row in rows:
+        if row["email"] == email:
+            for key, value in fields.items():
+                row[key] = "" if value is None else str(value)
+            row["updated_at"] = _now()
+            save(rows)
             return row
     raise KeyError(f"{email} is not in the ledger")
 
