@@ -41,7 +41,7 @@ def get(name: str, default: str = "") -> str:
 def require(name: str, hint: str = "") -> str:
     value = get(name)
     if not value:
-        raise ConfigError(f"Set {name} in .env{(' — ' + hint) if hint else ''}")
+        raise ConfigError(f"Set {name} in .env{(': ' + hint) if hint else ''}")
     return value
 
 

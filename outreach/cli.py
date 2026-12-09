@@ -343,7 +343,7 @@ def cmd_doctor(args) -> int:
     for name, hint in (("ANTHROPIC_API_KEY", "writing"), ("SENDER_NAME", "the From display name"),
                        ("GMAIL_ADDRESS", "the sending account"), ("GMAIL_APP_PASSWORD", "an app password")):
         value = config.get(name)
-        out(f"  {'ok ' if value else 'MISSING'} {name}{'' if value else ' — ' + hint}")
+        out(f"  {'ok ' if value else 'MISSING'} {name}{'' if value else ': ' + hint}")
         ok = ok and bool(value)
     out(f"  model: {config.model()} (check: {config.check_model()})")
     if config.get("ANTHROPIC_API_KEY"):
