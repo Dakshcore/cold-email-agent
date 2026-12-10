@@ -12,9 +12,10 @@ ROOT = Path(__file__).resolve().parent.parent
 PROFILE = ROOT / "profile" / "me.md"
 CAMPAIGNS = ROOT / "campaigns"
 
-# Real model ids. `claude-sonnet-5-5` and `claude-haiku-5-5` were invented and made every call 404.
-DEFAULT_MODEL = "claude-sonnet-4-5"
-DEFAULT_CHECK_MODEL = "claude-3-5-haiku-latest"
+# Model ids, read from GET /v1/models on 2026-12-10. They move: a retired id 404s, and this
+# repo already shipped one guess. If doctor reports a 404, list the models and update these two lines.
+DEFAULT_MODEL = "claude-sonnet-5-5"
+DEFAULT_CHECK_MODEL = "claude-haiku-5-5"
 
 
 class ConfigError(RuntimeError):

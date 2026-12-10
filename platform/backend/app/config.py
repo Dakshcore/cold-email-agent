@@ -8,7 +8,7 @@ class Settings(BaseSettings):
     jwt_secret: str = ""
     openai_api_key: str = ""
     anthropic_api_key: str = ""
-    anthropic_model: str = "claude-sonnet-4-5"
+    anthropic_model: str = "claude-sonnet-5-5"
     hunter_api_key: str = ""
     deepl_api_key: str = ""
     cloudflare_api_token: str = ""
@@ -60,7 +60,7 @@ class Settings(BaseSettings):
     # Research reads company websites. Addresses on private networks are refused unless this is true (local testing only).
     research_allow_private_hosts: bool = False
     # Smaller model that checks every written email against its sources and removes what they do not back.
-    anthropic_check_model: str = "claude-3-5-haiku-latest"
+    anthropic_check_model: str = "claude-haiku-5-5"
     # At most this many emails (first emails and follow-ups) to people at one company in any 7 days.
     max_touches_per_company_per_week: int = 2
     # A/B tests: no winner before this many sends per variant, and only at this false-winner rate.
