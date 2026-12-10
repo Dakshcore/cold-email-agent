@@ -23,6 +23,22 @@ class MailError(RuntimeError):
     pass
 
 
+def smtp_host() -> str:
+    return config.get("SMTP_HOST") or "smtp.gmail.com"
+
+
+def imap_host() -> str:
+    return config.get("IMAP_HOST") or "imap.gmail.com"
+
+
+def password(sender: dict) -> str:
+    """The app password for SMTP/IMAP (Gmail) or the relay's password. Never the login password."""
+    value = sender.get("app_password") or ""
+    if not value:
+        raise MailError("Set GMAIL_APP_PASSWORD (Gmail) or SMTP_PASSWORD (another provider) in .env")
+    return value
+
+
 def footer(sender: dict) -> str:
     """Two lines and an easy no. No postal address unless one is set (personal outreach, not bulk)."""
     lines = ["--", sender["name"]]
@@ -61,7 +77,7 @@ def message_id(message: EmailMessage) -> str:
 
 def send(message: EmailMessage, sender: dict, host: str = "", port: int = 0) -> str:
     """Send now over implicit TLS (465) or STARTTLS (587), whichever the server answers."""
-    host = host or "smtp.gmail.com"
+    host = host or smtp_host()
     context = ssl.create_default_context()
     attempts = [(port or 465, True)] if port else [(465, True), (587, False)]
     last: Exception | None = None
@@ -69,12 +85,12 @@ def send(message: EmailMessage, sender: dict, host: str = "", port: int = 0) -> 
         try:
             if implicit:
                 with smtplib.SMTP_SSL(host, try_port, timeout=30, context=context) as server:
-                    server.login(sender["address"], sender["app_password"])
+                    server.login(sender["address"], password(sender))
                     server.send_message(message)
             else:
                 with smtplib.SMTP(host, try_port, timeout=30) as server:
                     server.starttls(context=context)
-                    server.login(sender["address"], sender["app_password"])
+                    server.login(sender["address"], password(sender))
                     server.send_message(message)
             return message_id(message)
         except (smtplib.SMTPAuthenticationError, smtplib.SMTPSenderRefused, smtplib.SMTPRecipientsRefused):
@@ -99,9 +115,9 @@ def drafts_folder(box: imaplib.IMAP4_SSL) -> str:
 
 def save_draft(message: EmailMessage, sender: dict, host: str = "", port: int = 0) -> str:
     """Put the email in Gmail's Drafts folder. Nothing is sent. Returns the Message-ID."""
-    box = imaplib.IMAP4_SSL(host or "imap.gmail.com", port or 993, ssl_context=ssl.create_default_context())
+    box = imaplib.IMAP4_SSL(host or imap_host(), port or 993, ssl_context=ssl.create_default_context())
     try:
-        box.login(sender["address"], sender["app_password"])
+        box.login(sender["address"], password(sender))
         folder = drafts_folder(box)
         status, _ = box.append(folder, "\\Draft", imaplib.Time2Internaldate(time.time()), message.as_bytes())
         if status != "OK":
@@ -119,10 +135,10 @@ def replies(sender: dict, addresses: list[str], host: str = "") -> dict[str, str
 
     Only reads headers plus a short body excerpt, and only for addresses already in the ledger.
     """
-    box = imaplib.IMAP4_SSL(host or "imap.gmail.com", 993, ssl_context=ssl.create_default_context())
+    box = imaplib.IMAP4_SSL(host or imap_host(), 993, ssl_context=ssl.create_default_context())
     found: dict[str, str] = {}
     try:
-        box.login(sender["address"], sender["app_password"])
+        box.login(sender["address"], password(sender))
         box.select("INBOX", readonly=True)
         for address in addresses:
             status, ids = box.search(None, "FROM", f'"{address}"')

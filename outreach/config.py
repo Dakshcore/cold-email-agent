@@ -50,12 +50,16 @@ def sender() -> dict:
     """Who the email is from. The display name is not optional: a bare address reads as bulk mail."""
     return {
         "name": require("SENDER_NAME", "your real first and last name"),
-        "address": require("GMAIL_ADDRESS", "the Gmail account you send from"),
-        "app_password": require("GMAIL_APP_PASSWORD", "a Gmail app password, not your login password"),
+        "address": get("SENDER_EMAIL") or require("GMAIL_ADDRESS", "the account you send from"),
+        "app_password": get("GMAIL_APP_PASSWORD") or get("SMTP_PASSWORD"),
         "phone": get("SENDER_PHONE"),
         "link": get("SENDER_LINK"),
         "postal": get("SENDER_POSTAL"),
     }
+
+
+def ms_client_id() -> str:
+    return require("MS_CLIENT_ID", "the Application (client) ID of your Azure app registration")
 
 
 def model() -> str:

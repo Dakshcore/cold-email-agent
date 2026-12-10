@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from outreach import gmail, people, rank, research, write  # noqa: E402
+from outreach import gmail, mail, microsoft, people, rank, research, write  # noqa: E402
 from outreach import linting  # noqa: E402  (also puts tools/ on sys.path)
 
 import ledger  # noqa: E402
@@ -246,6 +246,116 @@ class LedgerTests(unittest.TestCase):
         ledger.add([{"email": "meera@acme.test"}], "acme")
         ledger.set_status("meera@acme.test", "bounced")
         self.assertTrue(ledger.is_suppressed("meera@acme.test"))
+
+
+class MailProviderTests(unittest.TestCase):
+    def test_provider_follows_the_address(self):
+        self.assertEqual(mail.provider({"address": "a@outlook.com"}), "microsoft")
+        self.assertEqual(mail.provider({"address": "a@hotmail.co.uk"}), "microsoft")
+        self.assertEqual(mail.provider({"address": "a@gmail.com"}), "gmail")
+        self.assertEqual(mail.provider({"address": "a@studio.dev"}), "smtp")
+
+    def test_override_wins(self):
+        import os
+        os.environ["MAIL_PROVIDER"] = "microsoft"
+        try:
+            self.assertEqual(mail.provider({"address": "a@studio.dev"}), "microsoft")
+        finally:
+            del os.environ["MAIL_PROVIDER"]
+
+    def test_footer_goes_on_every_channel(self):
+        sender = {"name": "Daksh Chaudhary", "address": "d@outlook.com", "link": "", "phone": "", "postal": ""}
+        self.assertIn("Not relevant? Reply", mail.body_with_footer("Hi.", sender))
+
+    def test_missing_password_says_what_to_set(self):
+        with self.assertRaises(gmail.MailError) as caught:
+            gmail.password({"address": "a@gmail.com", "app_password": ""})
+        self.assertIn("GMAIL_APP_PASSWORD", str(caught.exception))
+
+
+class FakeResponse:
+    def __init__(self, code, body):
+        self.status_code = code
+        self._body = body
+        self.text = str(body)
+
+    def json(self):
+        return self._body
+
+
+class FakeHttp:
+    def __init__(self, responses):
+        self.responses = list(responses)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def post(self, *args, **kwargs):
+        return self.responses.pop(0)
+
+    def get(self, *args, **kwargs):
+        return self.responses.pop(0)
+
+
+class MicrosoftTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.old_tokens = microsoft.TOKENS
+        microsoft.TOKENS = Path(self.tmp.name) / ".tokens.json"
+
+    def tearDown(self):
+        microsoft.TOKENS = self.old_tokens
+        self.tmp.cleanup()
+
+    def test_payload_is_plain_text(self):
+        payload = microsoft.message_payload("meera@acme.test", "your pricing page", "Body.")
+        self.assertEqual(payload["body"]["contentType"], "text")
+        self.assertEqual(payload["toRecipients"][0]["emailAddress"]["address"], "meera@acme.test")
+        self.assertEqual(payload["subject"], "your pricing page")
+
+    def test_no_login_says_so(self):
+        with self.assertRaises(microsoft.GraphError) as caught:
+            microsoft.token("client-1")
+        self.assertIn("outreach login", str(caught.exception))
+
+    def test_device_code_then_token_is_cached(self):
+        device = {"user_code": "ABCD", "verification_uri": "https://microsoft.com/devicelogin",
+                  "device_code": "dev", "interval": 0, "expires_in": 60}
+        pending = {"error": "authorization_pending"}
+        granted = {"access_token": "at", "refresh_token": "rt", "expires_in": 3600}
+        old = microsoft.httpx_client
+        microsoft.httpx_client = lambda: FakeHttp([FakeResponse(200, device), FakeResponse(400, pending), FakeResponse(200, granted)])
+        try:
+            printed = []
+            microsoft.login("client-1", sleep=lambda s: None, out=printed.append)
+        finally:
+            microsoft.httpx_client = old
+        self.assertTrue(any("ABCD" in line for line in printed))
+        self.assertEqual(microsoft.load_tokens()["refresh_token"], "rt")
+
+    def test_expired_token_is_refreshed(self):
+        microsoft.save_tokens({"access_token": "old", "refresh_token": "rt", "expires_at": 0, "client_id": "client-1"})
+        old = microsoft.httpx_client
+        microsoft.httpx_client = lambda: FakeHttp([FakeResponse(200, {"access_token": "new", "expires_in": 3600})])
+        try:
+            self.assertEqual(microsoft.token("client-1"), "new")
+        finally:
+            microsoft.httpx_client = old
+        self.assertEqual(microsoft.load_tokens()["access_token"], "new")
+
+    def test_refresh_failure_is_loud(self):
+        microsoft.save_tokens({"refresh_token": "rt", "expires_at": 0, "client_id": "client-1"})
+        old = microsoft.httpx_client
+        microsoft.httpx_client = lambda: FakeHttp([FakeResponse(400, {"error_description": "expired"})])
+        try:
+            with self.assertRaises(microsoft.GraphError) as caught:
+                microsoft.token("client-1")
+        finally:
+            microsoft.httpx_client = old
+        self.assertIn("expired", str(caught.exception))
 
 
 if __name__ == "__main__":

@@ -58,8 +58,32 @@ uv run outreach sync   --slug q1                            # who replied, who s
 cp .env.example .env
 ```
 
-Fill in `ANTHROPIC_API_KEY`, `SENDER_NAME`, `GMAIL_ADDRESS` and `GMAIL_APP_PASSWORD` (a Google app
-password, not your login password: Account → Security → 2-Step Verification → App passwords).
+Set `ANTHROPIC_API_KEY`, `SENDER_NAME` and `SENDER_EMAIL`, then pick one mail provider. The provider
+is chosen from your address; `MAIL_PROVIDER` overrides it.
+
+**Outlook.com, Hotmail, Live, Microsoft 365.** Outlook stopped accepting a password for SMTP on
+16 September 2024 (`5.7.139 basic authentication is disabled`), so an app password cannot work and
+none is asked for. The tool uses Microsoft Graph with a device-code sign-in. One step cannot be
+automated: the free app registration that issues a client id.
+
+1. portal.azure.com → Microsoft Entra ID → App registrations → New registration.
+2. Name it `outreach`; account types "Accounts in any organizational directory and personal Microsoft
+   accounts"; leave the redirect URI empty.
+3. Authentication → Advanced settings → **Allow public client flows: Yes**. Save.
+4. API permissions → Add a permission → Microsoft Graph → Delegated → `Mail.Send` and `Mail.ReadWrite`.
+5. Copy the **Application (client) ID** into `MS_CLIENT_ID` in `.env`.
+
+```bash
+uv run outreach login     # prints a code, opens microsoft.com/devicelogin
+```
+
+The refresh token is cached in `.tokens.json` (git-ignored, mode 600) and renewed on its own.
+
+**Gmail.** Account → Security → 2-Step Verification → App passwords, then set
+`GMAIL_APP_PASSWORD`. SMTP and IMAP with that password; no OAuth client needed.
+
+**Anything else.** `MAIL_PROVIDER=smtp` plus `SMTP_HOST`, `SMTP_PORT`, `IMAP_HOST` and
+`SMTP_PASSWORD`, for a domain or a relay that still allows password auth.
 
 Then fill in the two files the writer is allowed to use:
 
@@ -68,10 +92,10 @@ Then fill in the two files the writer is allowed to use:
 - `campaigns/<slug>/brief.md`: the cause, who to write to, the one ask, the offer, the tone.
 
 ```bash
-uv run outreach doctor     # keys, model ids, Gmail login, profile filled
+uv run outreach doctor     # keys, model ids, mail login, profile filled
 ```
 
-`doctor` makes one tiny API call and one IMAP login. If both pass, `draft` will work.
+`doctor` makes one tiny API call and one mail login. If both pass, `draft` will work.
 
 ## The brief is the whole product
 
@@ -82,8 +106,8 @@ first. If the brief is vague, the emails are vague, and no model fixes that.
 ## Layout
 
 - `outreach/`: the tool. `people` (find), `research` (facts), `rank`, `write` (the two gates),
-  `gmail`, `cli`. `linting.py` imports `tools/lint_email.py`, so this half and the Claude Code half
-  cannot drift apart.
+  `mail` (provider choice), `microsoft` (Graph), `gmail` (SMTP/IMAP), `cli`. `linting.py` imports
+  `tools/lint_email.py`, so this half and the Claude Code half cannot drift apart.
 - `tools/`: the shared draft linter and the CSV ledger.
 - `profile/me.md`, `campaigns/<slug>/`: your facts and one campaign each. Git-ignored.
 - `.claude/skills/cold-outreach/`: the same pipeline as a Claude Code skill, for driving it with MCP

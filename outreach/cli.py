@@ -23,7 +23,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import config, gmail, people, rank, research, write
+from . import config, gmail, mail, microsoft, people, rank, research, write
 from . import linting  # noqa: F401  (puts tools/ on sys.path)
 
 import ledger  # noqa: E402  (resolved by the line above)
@@ -183,12 +183,9 @@ def cmd_draft(args) -> int:
         except (write.WriteError, config.ConfigError) as error:
             out(f"  x {row['email']}: {error}")
             continue
-        message = gmail.build(row["email"], email["subject"], email["body"], sender)
-        msg_id = gmail.message_id(message)
-        if not args.no_gmail:
-            gmail.save_draft(message, sender)
+        msg_id = "" if args.no_gmail else mail.save_draft(row["email"], email["subject"], email["body"], sender)
         ledger.update(row["email"], status="drafted", subject=email["subject"], message_id=msg_id,
-                      draft_url=("gmail:drafts" if not args.no_gmail else str(draft_path(args.slug, row["email"]))))
+                      draft_url=(f"{mail.provider(sender)}:drafts" if not args.no_gmail else str(draft_path(args.slug, row["email"]))))
         made += 1
         out(f"  + {row['email']}  {email['lint']['words']} words  \"{email['subject']}\"")
         out(f"    {email['why'] or ''}")
@@ -206,12 +203,12 @@ def _deliver(slug: str, rows: list[dict], sender: dict, in_thread: bool) -> int:
             out(f"  x {row['email']}: no draft file")
             continue
         subject, body = linting.parse(path.read_text(encoding="utf-8"))
-        reply_to = row.get("message_id") if in_thread else None
-        message = gmail.build(row["email"], subject, body, sender, in_reply_to=reply_to,
-                              msg_id=row.get("message_id") if in_thread else None)
-        gmail.send(message, sender)
+        if in_thread and row.get("message_id"):
+            msg_id = mail.followup(row["message_id"], row["email"], subject, body, sender, send_it=True)
+        else:
+            msg_id = mail.send(row["email"], subject, body, sender)
         ledger.update(row["email"], status="sent", sent_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                      subject=subject, message_id=gmail.message_id(message))
+                      subject=subject, message_id=msg_id)
         sent += 1
         out(f"  sent {row['email']}  \"{subject}\"")
     return sent
@@ -269,13 +266,11 @@ def cmd_followup(args) -> int:
             out(f"  x {row['email']}: {error}")
             continue
         subject, body = linting.parse(email["text"])
-        message = gmail.build(row["email"], subject, body, sender, in_reply_to=row.get("message_id"))
+        mail.followup(row.get("message_id", ""), row["email"], subject, body, sender, send_it=args.send)
         if args.send:
-            gmail.send(message, sender)
             ledger.update(row["email"], followups="1", sent_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
             out(f"  sent follow-up to {row['email']}")
         else:
-            gmail.save_draft(message, sender)
             ledger.update(row["email"], followups="1")
             out(f"  drafted follow-up for {row['email']}")
         made += 1
@@ -308,18 +303,26 @@ def cmd_sync(args) -> int:
     if not rows:
         out("Nothing sent yet.")
         return 0
-    found = gmail.replies(sender, [row["email"] for row in rows])
+    found = mail.replies(sender, [row["email"] for row in rows])
     for row in rows:
         text = found.get(row["email"])
         if not text:
             continue
         ledger.update(row["email"], status="replied", replied_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
-        if gmail.opted_out(text):
+        if mail.opted_out(text):
             ledger.suppress(row["email"])
             out(f"  replied and said no: {row['email']} (suppressed)")
         else:
             out(f"  replied: {row['email']}")
     out(f"{len(found)} of {len(rows)} have answered.")
+    return 0
+
+
+def cmd_login(args) -> int:
+    """Device-code sign-in for Microsoft accounts. Prints a code; you approve it in a browser."""
+    client_id = config.ms_client_id()
+    microsoft.login(client_id, out=out)
+    out(f"Signed in as {microsoft.whoami(client_id)}. The token is cached in .tokens.json.")
     return 0
 
 
@@ -340,29 +343,42 @@ def cmd_status(args) -> int:
 
 def cmd_doctor(args) -> int:
     ok = True
-    for name, hint in (("ANTHROPIC_API_KEY", "writing"), ("SENDER_NAME", "the From display name"),
-                       ("GMAIL_ADDRESS", "the sending account"), ("GMAIL_APP_PASSWORD", "an app password")):
-        value = config.get(name)
+
+    def check(name: str, hint: str, value: str = "") -> bool:
+        nonlocal ok
+        value = value or config.get(name)
         out(f"  {'ok ' if value else 'MISSING'} {name}{'' if value else ': ' + hint}")
         ok = ok and bool(value)
+        return bool(value)
+
+    check("ANTHROPIC_API_KEY", "writing")
+    check("SENDER_NAME", "the From display name")
+    check("SENDER_EMAIL", "the account you send from")
     out(f"  model: {config.model()} (check: {config.check_model()})")
     if config.get("ANTHROPIC_API_KEY"):
         try:
             write.ask("Reply with the single word: ok", max_tokens=20)
             out("  ok  Anthropic answered")
         except Exception as error:
-            out(f"  FAIL Anthropic: {type(error).__name__}: {str(error)[:160]}")
+            out(f"  FAIL Anthropic: {type(error).__name__}: {str(error)[:200]}")
             ok = False
-    if config.get("GMAIL_ADDRESS") and config.get("GMAIL_APP_PASSWORD"):
-        try:
-            sender = config.sender()
-            imap = gmail.imaplib.IMAP4_SSL("imap.gmail.com", 993, ssl_context=gmail.ssl.create_default_context())
-            imap.login(sender["address"], sender["app_password"])
-            imap.logout()
-            out("  ok  Gmail IMAP login")
-        except Exception as error:
-            out(f"  FAIL Gmail: {type(error).__name__}: {str(error)[:160]}")
-            ok = False
+
+    try:
+        sender = config.sender()
+        kind = mail.provider(sender)
+        out(f"  provider: {kind}")
+        if kind == "microsoft":
+            check("MS_CLIENT_ID", "your Azure app registration's client id")
+            out(f"  ok  signed in as {mail.check(sender)}")
+        else:
+            check("GMAIL_APP_PASSWORD" if kind == "gmail" else "SMTP_PASSWORD", "an app password or relay password")
+            gmail.imaplib.IMAP4_SSL(gmail.imap_host(), 993, ssl_context=gmail.ssl.create_default_context()).login(
+                sender["address"], gmail.password(sender))
+            out(f"  ok  {kind} login at {gmail.imap_host()}")
+    except Exception as error:
+        out(f"  FAIL mail: {type(error).__name__}: {str(error)[:200]}")
+        ok = False
+
     try:
         config.profile_text()
         out("  ok  profile/me.md has no TODOs")
@@ -428,7 +444,10 @@ def main(argv: list[str] | None = None) -> int:
     status.add_argument("--all", action="store_true")
     status.set_defaults(func=cmd_status)
 
-    doctor = sub.add_parser("doctor", help="check keys, Gmail login and profile")
+    login = sub.add_parser("login", help="sign in to Outlook/Microsoft with a device code")
+    login.set_defaults(func=cmd_login)
+
+    doctor = sub.add_parser("doctor", help="check keys, mail login and profile")
     doctor.set_defaults(func=cmd_doctor)
 
     args = parser.parse_args(argv)
